@@ -20,6 +20,44 @@
 `registerProvider(name, { baseUrl, apiKey, api: "openai-completions", models })` 重新注册。
 `/trae-usage`、`/trae-checkin` 也随代理一并注册。
 
+## 企业内置模型
+
+企业租户在「企业配置 > 模型 > 企业内置模型」里添加的模型（`config_source: 2`）不走 Trae
+公共网关：它们的 `custom_config` 带自己的 `base_url`，并且 `client_connect: true`，用
+`llm_utils_chat` 调用会回 `4001 param is invalid`。适配层把它们合并回同一个 `trae` provider：
+
+1. 目录来自 **Pi 工厂的同一份企业目录**（`provider.enterprise`）：复用本机 Trae 登录调用
+   `/api/ide/v1/batch_get_detail_param`，只取 `config_source: 2`、`client_connect: true`、
+   `status !== false` 的行；`config_source: 3`（成员自己的自定义模型）不会出现。
+  适配层自己不再发现一遍：只在其尚未读过任何快照（本机首次）时通过 `ensureCatalog()` 等一次
+  租户读取，这次读取不解密任何 key。
+2. 从已安装的 Trae CN 客户端两个 DLL 里派生 AES-256-GCM 的 key/AAD（只读标记字节），
+   在内存中解开模型目录返回的 `ak` 原生封套；明文 key 不落盘、不写缓存，适配层根本看不到它。
+3. 按模型自己的 `provider` 选择 `openai-completions` / `openai-responses` /
+   `anthropic-messages`，去掉 transport 会自动追加的 `/chat/completions`、`/responses`、
+   `/v1/messages`。
+4. OMP 的静态 provider 只有一个 `baseUrl`/`apiKey`，所以 `trae` provider 通过自定义
+   `streamSimple` 分发。企业行**原样交回 Pi 分发器**（wire id、租户 baseUrl/key、Anthropic 的
+   bearer 头都在那里一处决定，首次请求自动 deferred 等解封），SOLO 行继续走回环 shim。
+   模型仍显示为 `trae/<显示名>`；与 SOLO 重名的行用租户显示名区分，
+   真正发给上游的仍是 `config_name`。
+5. Pi 工厂把同一批行也列在 `trae` 里，适配层按目录的 id 集合把它们从 SOLO 列表里排掉再重新添加，
+   所以每个企业模型只出现一次。
+
+```powershell
+omp models
+# trae (N)           <- SOLO + 企业内置模型
+omp -p "Reply with exactly: ok" --model trae/<企业内置显示名>
+```
+
+用 `traecli models` 可以核对账户当前可用的全部模型名；`trae/<name>` 的显示名与
+`traecli models` 一致。SOLO 模型消耗个人额度，企业内置模型走企业额度；个人额度用尽时
+SOLO 行会回 `4222`，企业内置行不受影响。
+
+`reasoning: false` 是保守声明：企业目录没有可靠暴露思考档位，OMP 不会对未知模型做探测请求。
+解封套失败（客户端升级换了 DLL 布局、或不是桌面版安装）时只跳过企业模型并打印警告，
+`trae` 的 SOLO 模型不受影响。
+
 ## 安装
 
 ```powershell

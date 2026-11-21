@@ -19,7 +19,7 @@
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { stream, streamSimple } from "@earendil-works/pi-ai/compat";
+import { stream, streamSimple, createAssistantMessageEventStream } from "@earendil-works/pi-ai/compat";
 import {
   TRAE_PROVIDERS,
   TRAE_PROVIDER_DISPLAY_NAMES,
@@ -43,6 +43,11 @@ import {
   traeStorageCandidates,
 } from "./lib/trae-core.js";
 import { registerTraeCommands } from "./commands.js";
+import {
+  EnterpriseProviders,
+  enterpriseAccount,
+  loadEnterpriseCache,
+} from "./lib/enterprise-providers.js";
 
 /** Every region, matching the DSH bundle's card tab order. */
 const REGION_KEYS = ["cn", "ai"];
@@ -458,14 +463,17 @@ class RegionStack {
  * baseUrl points at the loopback shim; Pi's openAI-completions API then routes
  * requests through it, exactly as DSH's PiAiAdapter did.
  */
-function createTraePiProvider(stack, logger) {
+function createTraePiProvider(stack, logger, enterprise) {
   const region = stack.region;
   const providerId = TRAE_PROVIDERS[region];
   const displayName = TRAE_PROVIDER_DISPLAY_NAMES[region];
 
+  /** Enterprise rows only join the CN provider; other regions stay SOLO-only. */
+  const enterpriseRows = () => (region === "cn" ? (enterprise?.catalogModels(providerId) ?? []) : []);
+
   const buildModels = () => {
     const baseUrl = stack.baseUrlOrPlaceholder();
-    return stack.catalog.current().map((info) => {
+    const solo = stack.catalog.current().map((info) => {
       // Pi has no per-model context budget card, so the DSH bundle's Max-window
       // selector is unreachable here and a row on its dev window would sit at
       // 200K/256K forever. Trae's live directory publishes both windows
@@ -505,6 +513,9 @@ function createTraePiProvider(stack, logger) {
         compat: { supportsReasoningEffort: info.reasoningEfforts !== undefined },
       };
     });
+    // Enterprise (企业内置) rows ride on the same provider: they are listed next
+    // to the SOLO roster and dispatched per model in `stream*` below.
+    return [...solo, ...enterpriseRows()];
   };
 
   const provider = {
@@ -556,14 +567,26 @@ function createTraePiProvider(stack, logger) {
     },
     getModels: () => buildModels(),
     refreshModels: async (context) => {
-      if (context.stored?.models?.length) {
+      // Publish the plugin's own roster first, from the account-guarded on-disk
+      // catalog. Pi's stored snapshot is deliberately NOT republished verbatim:
+      // it may still hold enterprise rows from another account, whose ids no
+      // longer dispatch here and whose tenant base URL would be sent to the
+      // SOLO shim.
+      const initial = buildModels();
+      if (initial.length > 0) {
         await context.publish({
-          persist: { models: context.stored.models, checkedAt: context.stored.checkedAt },
+          persist: { models: initial, checkedAt: context.stored?.checkedAt ?? Date.now() },
           update: () => {},
         });
       }
       if (!context.allowNetwork || context.signal.aborted) return;
       try {
+        // A networked refresh is also the moment to (re)read the tenant's
+        // enterprise rows: they live behind the tenant API, not behind the
+        // SOLO directory. The directory's own TTL/backoff keeps this cheap
+        // unless the snapshot has aged out.
+        if (enterprise !== undefined) await enterprise.refresh({ signal: context.signal });
+        if (context.signal.aborted) return;
         // Explicit refresh: skip the TTL, otherwise a directory discovered
         // moments ago would make the user's refresh a no-op.
         await stack.refreshCatalog({ force: true, signal: context.signal });
@@ -578,8 +601,18 @@ function createTraePiProvider(stack, logger) {
         if (stack.catalog.current().length === 0) stack.catalog.set(fallbackModelsFor(region));
       }
     },
-    stream: (model, context, options) => stream(model, context, options),
-    streamSimple: (model, context, options) => streamSimple(model, context, options),
+    stream: (model, context, options) =>
+      enterprise === undefined
+        ? stream(model, context, options)
+        : enterprise.dispatch(stream, model, context, options),
+    streamSimple: (model, context, options) =>
+      enterprise === undefined
+        ? streamSimple(model, context, options)
+        : enterprise.dispatch(streamSimple, model, context, options),
+    // Internal, not part of Pi's provider contract: the OMP adapter reuses this
+    // very directory instead of discovering (and decrypting) the tenant catalog
+    // a second time on its own.
+    ...(enterprise === undefined ? {} : { enterprise }),
   };
   return provider;
 }
@@ -591,10 +624,12 @@ export default async function activate(pi) {
   const stacks = [];
   try {
     for (const region of REGION_KEYS) {
-      // The factory registers the provider and seeds the catalog from the last
-      // discovered roster (or the static fallback on a cold start). Per Pi's
-      // extension contract it starts no socket here: the shim is opened from
-      // `session_start` or on the first model request.
+      // Build the region stack and seed its catalog from the last discovered
+      // roster (or the static fallback on a cold start). Per Pi's extension
+      // contract nothing starts a socket here: the shim is opened from
+      // `session_start` or on the first model request. The CN `trae` provider is
+      // registered below, after its enterprise rows have been seeded, so one
+      // registration carries the whole directory.
       const stack = new RegionStack(region, logger);
       const cached = loadCachedCatalog(region);
       if (cached === undefined) {
@@ -607,9 +642,51 @@ export default async function activate(pi) {
         }
       }
       stacks.push(stack);
-      pi.registerProvider(createTraePiProvider(stack, logger));
+    }
+  } catch (error) {
+    logger.error("activation failed; Trae models will be unavailable", error);
+  }
+
+  // Enterprise built-in (企业内置) models are CN-tenant-only and never touch the
+  // SOLO shim: each row is its own direct provider under the tenant's own
+  // URL/key. The listing is seeded from the snapshot, so a warm start costs a
+  // file read and no network; only a first run (or an account we have no
+  // snapshot for) blocks on the tenant read, because that is the only way the
+  // very first `pi --list-models` and startup picker can be complete.
+  const cnStack = stacks.find((stack) => stack.region === "cn");
+  const enterprise =
+    cnStack === undefined
+      ? undefined
+      : new EnterpriseProviders(cnStack, logger, {
+          createEventStream: createAssistantMessageEventStream,
+          providerId: TRAE_PROVIDERS[cnStack.region],
+        });
+  if (enterprise !== undefined) {
+    try {
+      const account = await enterpriseAccount(cnStack);
+      const snapshot = loadEnterpriseCache();
+      const seeded = enterprise.seed(snapshot, account);
+      if (!seeded) {
+        // No snapshot for this account: block once so the first listing is not
+        // empty. The result — including "this account has no enterprise model"
+        // — is written back, so this path runs once per account, not per start.
+        await enterprise.refresh({ force: true });
+      } else {
+        // Warm start: serve the snapshot now and replace it only when it has
+        // aged past its TTL (`refresh` checks that itself).
+        void enterprise.refresh();
+      }
+    } catch (error) {
+      logger.warn("trae: enterprise model registration skipped", error);
+    }
+  }
+
+  try {
+    for (const stack of stacks) {
+      pi.registerProvider(createTraePiProvider(stack, logger, stack.region === "cn" ? enterprise : undefined));
       logger.info(
-        `registered provider ${TRAE_PROVIDERS[region]} (${TRAE_PROVIDER_DISPLAY_NAMES[region]}) with ${stack.catalog.current().length} models`,
+        `registered provider ${TRAE_PROVIDERS[stack.region]} (${TRAE_PROVIDER_DISPLAY_NAMES[stack.region]}) with ${stack.catalog.current().length} models` +
+          (stack.region === "cn" && enterprise !== undefined ? ` + ${enterprise.catalogModels(TRAE_PROVIDERS.cn).length} enterprise` : ""),
       );
     }
   } catch (error) {
@@ -636,6 +713,11 @@ export default async function activate(pi) {
           if (credential === undefined) return;
           await stack.ensureReady();
           logger.info(`ready: ${TRAE_PROVIDERS[stack.region]} (${stack.catalog.current().length} models)`);
+          // Activation may have raced the sign-in (no CN credential then, so
+          // nothing to discover). Now that the account exists, pick up the
+          // tenant catalog; the TTL/backoff keeps this a no-op when activation
+          // already landed it.
+          if (stack.region === "cn") void enterprise?.refresh();
         } catch (error) {
           logger.warn(`trae ${stack.region}: shim/catalog warm-up failed`, error);
           ctx?.ui?.notify?.(`Trae ${stack.region}: 预热失败，模型可能不可用（${error?.message ?? error}）`, "warning");

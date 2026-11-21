@@ -23,7 +23,7 @@ Pi 模型运行时（openAI-completions API）
   -> 各自网关
 ```
 
-- **凭据**：读取本机 Qoder / Trae 桌面应用自己的登录（OSCrypt/DPAPI、storage.json），零配置，不写应用文件，不启动 OAuth。Trae 侧另支持 traex CLI 的登录（旧版 `~/.trae*/trae-jwt-token`、新版 `~/.trae*/cli/auth.json`，含企业租户网关），纯 CLI 机器也能直接接入。
+- **凭据**：读取本机 Qoder / Trae 桌面应用自己的登录（OSCrypt/DPAPI、storage.json），零配置，不写应用文件，不启动 OAuth。Trae 侧另支持 traex CLI 的登录（旧版 `~/.trae*/trae-jwt-token`、新版 `~/.trae*/cli/auth.json`，含企业租户网关），纯 CLI 机器也能直接接入。企业租户的**企业内置模型**（`config_source: 2`）自带 base_url/key，列在 `trae` 目录里按模型分发直连，明文 key 只在本进程内存里。
 - **认证**：`auth.apiKey.check()` 只认已登录的区域（未登录的区域不出现）；`auth.apiKey.resolve()` 每次请求把 shim 的 bearer token 交给 Pi。Qoder/Trae 的真实令牌从不进入 Pi。
 - **目录**：`refreshModels()` 拉取实时模型目录；失败时保留磁盘缓存的最后一份（Qoder CatalogStore / Trae 静态 fallback）。
 - **推理档位**：保留了 DSH 插件的关键决策 —— `compat.supportsDeveloperRole: false`（Qoder 不接受 developer 角色，缺了它每个请求都会 403 并报一个虚构的「排队中」错误），以及 Qoder 侧**刻意不声明 `maxTokens`**（声明后 pi-ai 会把它作为输出上限发成 `max_tokens`，推理与回答共用该预算会截断长回复），只广告 `contextWindow` 供 `--list-models` 显示。
@@ -46,15 +46,22 @@ pi-connect/                            (仓库根：npm workspaces)
 │  ├─ THIRD_PARTY_NOTICES.md  上游 MIT 归属
 │  └─ lib/                原插件无依赖协议模块（原样复用）
 ├─ pi-connect-trae/
-│  ├─ index.js            Pi 扩展入口（注册 trae / trae-global）
+│  ├─ index.js            Pi 扩展入口（注册 trae / trae-global，企业内置模型并入 trae）
 │  ├─ commands.js         /trae-usage、/trae-checkin
 │  ├─ build-core.mjs      从 DSH bundle 生成 lib/trae-core.js 的构建脚本
 │  ├─ package.json        npm 包元数据 + pi.extensions 清单
 │  ├─ README.md           包说明
 │  ├─ THIRD_PARTY_NOTICES.md  上游 MIT 归属
+│  ├─ test-enterprise-models.cjs   企业模型发现/解封套/分块扫描的离线回归测试
+│  ├─ test-enterprise-providers.cjs  企业模型 -> Pi 描述符与请求改写的离线回归测试
+│  ├─ test-enterprise-directory.cjs  企业目录（快照/TTL/退避/分发/换号）的离线回归测试
 │  └─ lib/trae-core.js    从 DSH bundle 手术提取的协议核心
+│     lib/enterprise-models.js     企业内置模型发现 + 原生凭据封套解密
+│     lib/enterprise-providers.js  企业目录：快照、id 分配、按模型分发（Pi + OMP 共用）
 ├─ omp-connect-trae/     OMP（oh-my-pi）适配包（本地 link，不发 npm）
 │  ├─ index.js            OMP 扩展入口：捕获 Pi provider 对象 -> OMP registerProvider(name, config)
+│  ├─ lib/merge.js        纯合并规则：企业行交回 Pi 分发器，SOLO 行走 shim
+│  ├─ test-merge.cjs      合并规则的离线回归测试
 │  └─ package.json        omp.extensions 清单
 ├─ cyrene/ide-account-bridge/    昔涟（Cyrene）宿主版（见下方说明）
 │  ├─ src/entry.js         插件入口：register / unregister / open，IPC + 三个 Agent 工具
@@ -122,10 +129,23 @@ omp plugin install ~/.pi/packages/pi-connect/omp-connect-trae
 # extensions:
 #   - ~/.pi/packages/pi-connect/omp-connect-trae
 
-omp plugin list                        # ● omp-connect-trae@1.0.0
-omp models                             # trae (N)
+omp plugin list                        # ● omp-connect-trae@1.1.0
+omp models                             # trae (N)：SOLO + 企业内置模型
 omp -p "Reply with exactly: ok" --model trae/DeepSeek-V4.1-Flash
 ```
+
+企业租户的「企业内置模型」（`config_source: 2`）不走 Trae 公共网关，两个宿主都把它们列进 `trae` 供应商：
+
+- **Pi**：`trae` 目录里同时列出 SOLO 与企业内置（企业行用显示名做 id，`stream*` 按模型分发到
+  各自的 api/baseUrl/key）；目录快照落盘（无 key），解封套发生在发现目录时，明文只在本进程内存。
+- **OMP**：静态 provider 配置没有「按请求注入 baseUrl/token」的钩子，所以用一条自定义
+  `streamSimple`：企业行原样交回 Pi 的分发器（wire id、租户 baseUrl/key、Anthropic bearer 都在
+  Pi 侧一处决定），SOLO 行继续走回环 shim。适配层直接复用 Pi 的**同一份目录**
+  （`provider.enterprise`：id 分配、快照、TTL、key 缓存），不会自己再发现一遍租户目录，
+  也不会再扫一遍客户端 DLL。
+
+两边都复用同一套解密：从本机 Trae CN 客户端的 DLL 派生原生凭据封套的 key/AAD，在内存中解开
+`custom_config.ak`，明文 key 不落盘。`traecli models` 可用来核对账户当前可用的模型名。
 
 注意：
 
@@ -236,14 +256,20 @@ DSH 版把用量/签到放在设置卡片里；Pi 没有卡片，因此改为斜
 ## 使用
 
 ```powershell
-pi --list-models                       # 查看全部模型（含 qoder-cn / qoder / trae）
+pi --list-models                       # trae（含企业内置）/ trae-global / qoder-cn / qoder
 pi --provider qoder-cn --model DeepSeek-Flash --print "你好"
 pi --provider trae --model DeepSeek-V4-Flash-Official --print "你好"
+pi --model "trae/<企业内置显示名>" --print "你好"     # 企业内置模型（同一个 trae 目录）
 # 在交互式会话中：
 /qoder-usage
 /trae-checkin
 /skill:pi-connect-model-catalog        # 让 agent 自己查/刷新模型目录（见「随包 skill」）
 ```
+
+企业内置模型只在「国内版已登录 + 租户控制台配置了企业内置模型」时出现，其余情况安静跳过。
+它们的目录快照写在 `~/.pi/agent/cache/dsh-connect-trae/enterprise-models.json`（**只有元数据**，
+不含 key），TTL 6 小时，过期后台刷新；换账号后不会沿用上一份快照。租户没有配置企业内置模型时
+同一文件记一条空目录（TTL 30 分钟），所以普通账号只在首次（或换号后首次）为一次租户读取付等待。
 
 ### 昔涟（Cyrene）宿主
 
@@ -265,8 +291,16 @@ OpenAI 兼容档案（`contextWindowTokens` 手填）。
 - `trae-global` 本机无国际版登录，正确跳过；`qoder`（国际版）上游偶发 `provider_error` 为该账号额度/网关问题（与 DSH 插件 README 记录的已知行为一致），非移植缺陷。
 - `npm pack` 产物解包后单独加载，14+2+4 模型全部注册、对话正常。
 - OMP（oh-my-pi 18.18.3）：`omp plugin install` link `omp-connect-trae` 后，`omp models` 列出
-  `trae (21)`；`omp -p "Reply with exactly: ok" --model trae/DeepSeek-V4.1-Flash` 实测返回 `ok`
-  （走适配层注册的回环 shim）。直接加载 Pi 包则复现 `p.streamSimple` 崩溃，故必须有适配层。
+  `trae (N)`；`omp -p "Reply with exactly: ok" --model trae/<企业内置显示名>` 实测返回 `ok`
+  （SOLO 行走回环 shim，企业内置行走直连）。直接加载 Pi 包则复现 `p.streamSimple` 崩溃，
+  故必须有适配层。
+- 企业内置模型（企业租户实测）：`omp models` 同时列出 SOLO 与全部企业内置行，逐个实测均返回 `ok`；
+  个人额度用尽时 SOLO 行回 `4222`，企业内置行不受影响。
+- Pi 侧同一批企业内置模型（2026-11-21）：`pi --list-models` 的 `trae` 同时列出 SOLO 与企业内置
+  （后者用显示名做 id），逐个实测均返回 `ok`（`openai-completions` / `openai-responses` /
+  `anthropic-messages` 三条线都通）；SOLO 与企业内置互不影响。OMP 侧同样实测 `ok`。
+  两边的企业内置模型走同一份目录与同一套解密：冷启动后的首个请求解封一次 key（本机 DLL 扫描
+  约 6 秒），之后按进程缓存；目录本身按快照 TTL 后台刷新，不再阻塞激活。
 
 ## 与 DSH 版本的差异
 

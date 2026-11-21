@@ -19,6 +19,7 @@
     "node": "^22.19.0 || >=24.0.0"
   },
   "scripts": {
+    "test": "npm test -w @citie114514/pi-connect-trae && node omp-connect-trae/test-merge.cjs",
     "pack": "npm pack --workspaces --pack-destination dist",
     "pack:qoder": "npm pack -w @citie114514/pi-connect-qoder --pack-destination dist",
     "pack:trae": "npm pack -w @citie114514/pi-connect-trae --pack-destination dist",

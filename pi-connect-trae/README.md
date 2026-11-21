@@ -12,10 +12,11 @@
 
 | provider | 说明 |
 | --- | --- |
-| `trae` | 国内版（CN 网关） |
+| `trae` | 国内版（CN 网关）；企业租户的**企业内置模型**也列在这里 |
 | `trae-global` | 国际版（trae.ai 网关） |
 
 只注册本机**实际已登录**的区域；未登录的区域安静跳过，不会在模型列表里留下死路由。
+企业内置模型仅在「国内版已登录 + 租户控制台配了企业内置模型」时出现。
 
 ## 工作原理
 
@@ -112,9 +113,66 @@ setx PI_TRAE_CN_CHAT_BASE "https://console.enterprise.trae.cn"
 ## 使用
 
 ```powershell
-pi --list-models                                     # 查看 trae 的模型
+pi --list-models                                     # trae（SOLO + N 企业内置）、trae-global
 pi --provider trae --model DeepSeek-V4-Flash-Official --print "你好"
+pi --model "trae/<企业内置显示名>" --print "你好"     # 企业内置模型（同一个 trae 目录）
 ```
+
+## 企业内置模型（企业控制台直连）
+
+企业租户在「企业配置 > 模型 > 企业内置模型」里添加的模型（`config_source: 2`）**不走 Trae 的
+SOLO 网关**：它们的 `custom_config.client_connect` 为 `true`，由企业配置的第三方 base_url + key
+直连，公共网关对它们一律回 `4001 param is invalid`。
+
+这些模型列在 `trae` 供应商目录里，与 SOLO 模型同列，一个供应商就能看全账号：
+
+```
+trae/<显示名>              # 显示名由租户控制台配置
+```
+
+- 模型用**显示名**做 id，避免与同名 SOLO 模型撞车；
+  真正发出去的请求体里仍是上游 `config_name`。
+- `stream` / `streamSimple` 按模型分发：企业行走各自的 `api` / `baseUrl` / `key`，
+  其余模型照旧过回环 shim。
+
+`pi --list-models` 里 `trae` 会同时列出两批（SOLO + N 个企业内置）：
+
+```
+trae                      <企业内置显示名>              1.0M     32.8K    no        yes
+```
+
+- **密钥只在本进程内存里。** 目录里的 `custom_config.ak` 是 Trae 原生凭据封套
+  （`base64(nonce[12] || AES-256-GCM 密文 || tag[16])`），key/AAD 从本机 Trae CN 客户端的
+  `modules/ai-agent/{harness,ai_agent}.dll` 标记字节派生（只读标记，不碰客户端自己的凭据）。
+  解封套发生在**发现目录时**（冷启动首次发现或快照过期后的刷新），解出的明文只留在本进程内存；
+  落盘快照永远只有元数据。
+- **首帧不阻塞列表。** 快照里没有 key，所以冷启动后的首个请求需要在 `stream`/`streamSimple`
+  里等一次解封：这两个钩子必须同步返回，插件用一个 deferred 流先把事件转发出来，同一进程
+  后续请求直接同步命中。
+- **目录快照 6 小时 TTL。** `~/.pi/agent/cache/dsh-connect-trae/enterprise-models.json` 记录
+  目录元数据与所属账号；冷启动直接同步命中（`pi --list-models`、启动时的模型选择器都能看到），
+  过期后后台刷新。快照不含明文 key，换账号也不会沿用上一份。
+- **空结果也是结果。** 租户没有配置企业内置模型时，同一份快照里记一条空目录（30 分钟 TTL），
+  这样普通账号只在**首次**（或换号后首次）为一次租户读取付等待，之后启动都是纯文件读取；
+  被授予新模型后最多半小时就会出现在列表里。
+- **Anthropic 路由要补 bearer。** 租户的 Anthropic 兼容网关在 beta 端点只看
+  `Authorization: Bearer`，而 pi-ai 的 anthropic 实现发的是 `x-api-key`，会回
+  `401 apikey is empty`；插件在解析凭据时把 bearer 头一并交给 Pi。
+- **与 SOLO 模型互不影响。** 个人额度用尽时 SOLO 行回 `4222`，企业内置行照常；反过来租户目录
+  读取失败（没装桌面版、DLL 布局变了、租户接口抖动）只跳过企业模型，`trae` 供应商不受影响；
+  已注册的企业行在失败时保留上一份快照，不会中途消失。
+- **思考档位保守声明**：租户目录没有可靠的思考档位信息，故 `reasoning: false`（与 OMP 适配层一致）。
+- **失败退避**：一次发现失败后 60 秒内不再重扫 DLL（否则每个请求都要读几百 MB），显式刷新不受限。
+  但显式的模型刷新（`refreshModels`）不会强制重扫企业目录：它仍按快照 TTL 走，否则每次点刷新
+  都要扫一遍客户端（约 6 秒）；SOLO 目录本身仍是立即刷新。
+- **只支持 Windows / macOS。** DLL 标记只在 Windows 安装（`%LOCALAPPDATA%\Programs\Trae CN*`）与
+  macOS 的 `Trae CN.app` 里探测；Linux 上没有对应布局，企业内置模型安静跳过，SOLO 模型不受影响。
+- **同一份目录也给 OMP 适配层用。** `provider.enterprise` 把这份目录（id 分配、快照、TTL、key 缓存、
+  按模型分发）暴露给 `omp-connect-trae`，适配层只做合并/转发，不会自己再发现一次租户目录。
+
+> 合规提醒：key/AAD 的派生方式与 Trae 原生客户端（以及 magpie-agent-trae-intl 等第三方项目）一致，
+> 只读取本机已安装客户端里的标记字节，不修改也不上传任何客户端文件；解出的 key 仅用于本进程对
+> 该租户网关的调用。请确认这符合你所处环境的使用条款。
 
 ## 与 DSH 版的差异
 
@@ -128,6 +186,9 @@ pi --provider trae --model DeepSeek-V4-Flash-Official --print "你好"
   OpenAI 风格的 `{"error":{"message":…,"type":"trae_upstream_error"}}` + `[DONE]`，
   Pi 把它当普通模型错误呈现，会话存活。
 - **企业版（企业租户）网关自动探测**，见上节。
+- **企业内置模型直连**：`config_source: 2` 的模型列在 `trae` 目录里（用显示名做 id，按模型
+  分发到各自的 api/baseUrl/key）；密钥只在本进程内存，目录快照（无 key）落盘、6 小时 TTL（空目录
+  30 分钟），见上节。
 - **部分发现不丢弃可用模型。** Trae 的目录分散在多个 function 下。某个 function 失败
   （HTTP 5xx、超时，或该账号本就无权访问某个模式）时，其余 function 返回的模型照常启用，
   只是不推进 TTL，下一个请求会重试补齐；只有全部失败才保留上一份目录。此前任一 function
@@ -182,6 +243,23 @@ node build-core.mjs
 >
 > 脚本已经包含「删掉每请求调试输出」这一步（`4e`），所以重建至少不会把 issue #1 里那条
 > `chat request received {...}` 带回来。
+
+## 测试
+
+企业内置模型这条线的回归测试全离线（无网络、无登录、无 Pi 宿主、不读本机 DLL）：
+
+```powershell
+cd pi-connect-trae
+npm test
+# 或者单独跑：
+node test-enterprise-models.cjs      # 目录解析 + 原生封套解密 + 1 MiB 分块扫描
+node test-enterprise-providers.cjs   # 描述符/请求改写/快照去 key
+node test-enterprise-directory.cjs   # 快照播种、TTL、退避、换号、按模型分发、deferred 首帧
+node test-enterprise.cjs             # 企业网关探测（既有）
+```
+
+`lib/enterprise-providers.js` 不引用 `@earendil-works/pi-ai`（事件流工厂与 discovery 都是注入的），
+所以这些测试不需要安装宿主包。OMP 适配层的合并规则在 `omp-connect-trae/test-merge.cjs`。
 
 ## 许可
 

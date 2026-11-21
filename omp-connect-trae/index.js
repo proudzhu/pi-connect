@@ -18,6 +18,12 @@
  * resolved — are resolved up front. The shim stays in-process for the
  * session's lifetime, which is what makes the static baseUrl/apiKey valid.
  *
+ * Enterprise-built-in models (one base URL/key per model) are merged into the
+ * same CN provider by `lib/merge.js`; the model list still reads `trae/<name>`.
+ * The rows — and their ids, snapshot, TTL and per-request dispatch — come from
+ * the Pi directory captured with the provider, so the adapter never runs a
+ * second tenant discovery (or a second DLL scan) of its own.
+ *
  * The adapter is loaded as an OMP extension module, so OMP's legacy Pi compat
  * layer rewrites the package's `@earendil-works/*` imports onto its bundled
  * host modules.
@@ -28,24 +34,20 @@
  * discovery once; after that the on-disk catalog makes it a short wait.
  */
 import activate from "../pi-connect-trae/index.js";
+import { mergeEnterprise, toOmpModel } from "./lib/merge.js";
 
 /** Region registrations resolved on the first factory call, reused afterwards. */
 let registrations;
 
-/** Convert Pi's model descriptor to OMP's ProviderModelConfig. */
-function toOmpModel(m) {
-  const input = (m.input ?? ["text"]).filter((value) => value === "text" || value === "image");
-  return {
-    id: m.id,
-    name: m.name,
-    reasoning: Boolean(m.reasoning),
-    input: input.length > 0 ? input : ["text"],
-    cost: m.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: m.contextWindow,
-    maxTokens: m.maxTokens,
-  };
-}
-
+/**
+ * Resolve every captured region provider into an OMP registration.
+ *
+ * The enterprise directory is read, never own-discovered: its rows are the Pi
+ * factory's rows, which keeps one id space (and one key cache) across the two
+ * hosts. `ensureCatalog()` only blocks when no snapshot answered for this
+ * account — it reads the tenant catalogue but not the client DLLs, because the
+ * keys stay lazy.
+ */
 async function resolveRegistrations(pi) {
   const captured = [];
   const proxy = new Proxy(pi, {
@@ -73,8 +75,25 @@ async function resolveRegistrations(pi) {
     }
     const auth = resolution?.auth;
     if (auth?.apiKey === undefined || auth?.baseUrl === undefined) continue;
-    const models = provider.getModels().map(toOmpModel);
-    if (models.length === 0) continue;
+    // Pi attaches the (bounded, snapshot-first) enterprise directory to the CN
+    // provider; other regions have none.
+    const directory = provider.enterprise;
+    if (directory !== undefined) {
+      try {
+        await directory.ensureCatalog();
+      } catch (error) {
+        console.warn("[trae-omp] enterprise catalog unavailable; listing SOLO models only", error);
+      }
+    }
+    const enterpriseIds = new Set((directory?.catalogModels(provider.id) ?? []).map((model) => model.id));
+    // The Pi factory already lists the enterprise rows; they are re-added by
+    // `mergeEnterprise` with this host's dispatch, so drop them here rather
+    // than registering each of them twice.
+    const models = provider
+      .getModels()
+      .filter((model) => !enterpriseIds.has(model.id))
+      .map((model) => toOmpModel(model));
+    if (models.length + enterpriseIds.size === 0) continue;
     resolved.push({
       name: provider.id,
       config: {
@@ -83,6 +102,9 @@ async function resolveRegistrations(pi) {
         api: "openai-completions",
         models,
       },
+      provider,
+      auth,
+      directory,
     });
   }
   return resolved;
@@ -90,7 +112,10 @@ async function resolveRegistrations(pi) {
 
 export default async function (pi) {
   // Child sessions bind a fresh API and run factories again. Reuse the first
-  // resolution: registering again is required, but a second shim is not.
+  // resolution: registering again is required, but a second shim (and a second
+  // enterprise catalogue) is not.
   registrations ??= await resolveRegistrations(pi);
-  for (const { name, config } of registrations) pi.registerProvider(name, config);
+  for (const registration of registrations) {
+    pi.registerProvider(registration.name, mergeEnterprise(registration, registration.directory));
+  }
 }

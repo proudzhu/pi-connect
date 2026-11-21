@@ -53,6 +53,23 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Credential envelope (enterprise built-in models)
+
+`lib/enterprise-models.js` unseals the `custom_config.ak` envelopes that a Trae
+enterprise tenant's catalogue returns. The envelope format
+(`base64(nonce[12] || AES-256-GCM ciphertext || tag[16])`) and the key/AAD
+material are not third-party code: they are read out of the symbols of the
+locally installed Trae CN client (`modules/ai-agent/harness.dll` and
+`ai_agent.dll`, marker bytes only) using the same contract the native client
+uses. Nothing in the client is modified, and no client file is uploaded; the
+plaintext key stays in this process's memory and is never written to the
+on-disk catalogue snapshot (`~/.pi/agent/cache/dsh-connect-trae/enterprise-models.json`).
+The derivation is documented in `test-enterprise-models.cjs` via a synthetic
+round-trip, so the behaviour is verifiable without a Trae installation.
+
+Use it only with your own account and only where that is permitted by the terms
+that apply to you.
+
 ## Trademarks
 
 Trae is a trademark of its respective owner. This project is not affiliated
