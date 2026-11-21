@@ -23,7 +23,7 @@ Pi 模型运行时（openAI-completions API）
   -> 各自网关
 ```
 
-- **凭据**：读取本机 Qoder / Trae 桌面应用自己的登录（OSCrypt/DPAPI、storage.json），零配置，不写应用文件，不启动 OAuth。
+- **凭据**：读取本机 Qoder / Trae 桌面应用自己的登录（OSCrypt/DPAPI、storage.json），零配置，不写应用文件，不启动 OAuth。Trae 侧另支持 traex CLI 的登录（旧版 `~/.trae*/trae-jwt-token`、新版 `~/.trae*/cli/auth.json`，含企业租户网关），纯 CLI 机器也能直接接入。
 - **认证**：`auth.apiKey.check()` 只认已登录的区域（未登录的区域不出现）；`auth.apiKey.resolve()` 每次请求把 shim 的 bearer token 交给 Pi。Qoder/Trae 的真实令牌从不进入 Pi。
 - **目录**：`refreshModels()` 拉取实时模型目录；失败时保留磁盘缓存的最后一份（Qoder CatalogStore / Trae 静态 fallback）。
 - **推理档位**：保留了 DSH 插件的关键决策 —— `compat.supportsDeveloperRole: false`（Qoder 不接受 developer 角色，缺了它每个请求都会 403 并报一个虚构的「排队中」错误），以及 Qoder 侧**刻意不声明 `maxTokens`**（声明后 pi-ai 会把它作为输出上限发成 `max_tokens`，推理与回答共用该预算会截断长回复），只广告 `contextWindow` 供 `--list-models` 显示。

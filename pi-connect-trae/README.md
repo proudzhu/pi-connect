@@ -60,6 +60,20 @@ pi install npm:@citie114514/pi-connect-trae
 
 插件自有刷新后的凭据副本存放在 `~/.pi/agent/cache/dsh-connect-trae/`（原 DSH 版放在 DSH home）。
 
+凭据来源（按顺序探测，读到即用，都只认已登录账号）：
+
+| 来源 | 路径 |
+| --- | --- |
+| Trae 桌面版 | Linux `~/.config/{trae-cn,Trae CN,trae,Trae}/User/globalStorage/storage.json`；macOS / Windows 对应目录 |
+| traex CLI（旧版裸 JWT） | `~/.trae-cn/trae-jwt-token`、`~/.trae/trae-jwt-token` |
+| traex CLI（新版 auth.json） | `~/.trae-cn/cli/auth.json`、`~/.trae/cli/auth.json` |
+
+新版 CLI 的 `auth.json` 形如 `{ trae: { access_token, refresh_token, user_id, user_name,
+expires_at, region, endpoints: { api_base_url }, tenant } }`，`credential_kind` 为
+`cloud_ide_jwt`，与桌面版是同一类令牌。插件只读该文件、不在本地刷新：CLI 会自己原地更新，
+若插件拿同一个 refresh token 去换新令牌，可能把 CLI 仍在使用的令牌轮换掉。令牌过期后跑一次
+Trae CLI 即可刷新。
+
 ## 企业版（企业租户）账号
 
 企业版 TRAE CN 席位**不走公共网关**。公共网关 `trae-api-cn.mchost.guru` 只看个人额度包，
@@ -73,9 +87,11 @@ pi install npm:@citie114514/pi-connect-trae
 1. 环境变量 `PI_TRAE_CN_CHAT_BASE`（最高优先级，直接覆盖）
 2. TRAE CN 桌面版最新的 `logs/<会话>/main.log` 里的 `"HostInfo"` 块
    （取最近 4 个会话，匹配 `Api`/`Core`/`Console`/`SoloDomain` 中形如 `enterprise.trae.*` 的地址）
-3. 缓存 `~/.pi/agent/cache/dsh-connect-trae/gateway-cn.json`
+3. 纯 CLI 机器（没有桌面版日志会话）→ traex `cli/auth.json` 的
+   `trae.endpoints.api_base_url`（回退 `trae.tenant.proxy_domain`），只接受租户域名
+4. 缓存 `~/.pi/agent/cache/dsh-connect-trae/gateway-cn.json`
    （日志被轮转或清理后兜底，避免静默回落公共网关又撞 4008）
-4. 都没有 → 公共网关，个人账号行为不变
+5. 都没有 → 公共网关，个人账号行为不变
 
 扫描只在**每个 IDE 会话**里做一次：会话目录名（`logs/20261026T083754` 这种）就是日志的「代」，
 同一个会话的日志里不可能出现第二个租户，而下次启动 IDE 会写新目录 —— 也正是重新登录、

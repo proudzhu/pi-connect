@@ -653,6 +653,35 @@ function parseTraeCliToken(text) {
 		...expiresAtMs === void 0 ? {} : { expiresAtMs }
 	};
 }
+/**
+* Parse the newer traex CLI auth document (`<cli home>/cli/auth.json`).
+*
+* Shape (verified 2026-11 on a Linux CN enterprise seat):
+* `{ auth_mode, last_refresh, trae: { access_token, refresh_token, user_id,
+* user_name, expires_at, region, endpoints: { api_base_url, ... }, tenant } }`.
+* `credential_kind` is `cloud_ide_jwt`, so the token is the same kind the
+* desktop install exposes and the CLI keeps refreshing it in place.
+*
+* The tenant fields matter on a CLI-only machine: there is no IDE `main.log`
+* `HostInfo` block to scan, so `endpoints.api_base_url` (or `proxy_domain`) is
+* the only record of the enterprise gateway the seat must be billed through.
+*/
+function parseTraeCliAuthDocument(text) {
+	const document = JSON.parse(text);
+	if (typeof document !== "object" || document === null || Array.isArray(document)) throw new Error("Trae CLI auth document must be an object");
+	const value = typeof document["trae"] === "object" && document["trae"] !== null ? document["trae"] : document;
+	const accessToken = optionalString(value["access_token"]) ?? optionalString(value["accessToken"]);
+	if (accessToken === void 0) throw new Error("Trae CLI auth document has no trae.access_token");
+	const endpoints = typeof value["endpoints"] === "object" && value["endpoints"] !== null ? value["endpoints"] : {};
+	return {
+		accessToken,
+		userId: optionalString(value["user_id"]) ?? "",
+		accountName: optionalString(value["user_name"]),
+		userRegion: userRegionOf(value["region"]),
+		host: optionalString(endpoints["api_base_url"]) ?? optionalString(value["host"]),
+		expiresAtMs: timeToMs(value["expires_at"])
+	};
+}
 //#endregion
 //#region src/paths.ts
 const APP_NAMES = {
@@ -755,7 +784,7 @@ function traeStorageCandidates(platform = process.platform, home = homedir(), en
 			source: "desktop"
 		});
 	}
-	return [...result, ...traeCliCandidates(platform, home, env)];
+	return [...result, ...traeCliCandidates(platform, home, env), ...traeCliAuthCandidates(platform, home, env)];
 }
 /**
 * Candidate CLI token paths. Only CN/SOLO editions are targeted here for the
@@ -782,6 +811,28 @@ function traeCliCandidates(platform = process.platform, home = homedir(), env = 
 			source: "cli"
 		});
 	}
+	return result;
+}
+/**
+* Credential files written by the newer `traex` CLI.
+*
+* The CLI keeps its own auth document under `<cli home>/cli/auth.json` instead
+* of the bare `trae-jwt-token` file the first CLI revisions wrote. Both dotfile
+* homes are probed: the `auth.json` itself carries the region (`trae.region`),
+* and on the real Linux install the CN account lives under `~/.trae`, not
+* `~/.trae-cn`.
+*/
+function traeCliAuthCandidates(platform = process.platform, home = homedir(), env = process.env) {
+	const roots = [];
+	if (platform === "win32") {
+		for (const value of [env.USERPROFILE, home]) if (typeof value === "string" && value !== "" && !roots.includes(value)) roots.push(value);
+	} else roots.push(home);
+	const result = [];
+	for (const root of roots) for (const name of CLI_HOME_NAMES) result.push({
+		edition: "cn",
+		path: join(root, name, "cli", "auth.json"),
+		source: "cli-auth"
+	});
 	return result;
 }
 //#endregion
@@ -892,6 +943,31 @@ function traeCnHostInfoHost(text) {
 		if (typeof host === "string" && TRAE_CN_ENTERPRISE_HOST_RE.test(host)) return host.replace(/\/+$/, "");
 	}
 }
+/**
+* Enterprise host recorded in the traex CLI's auth document.
+*
+* A CLI-only machine has no IDE log to scan, but the CLI's login response does
+* persist the tenant gateway (`endpoints.api_base_url`, falling back to
+* `tenant.proxy_domain`). Only tenant hosts are returned: a personal account's
+* `api_base_url` is the public portal and must not override the region gateway.
+*/
+function traeCliAuthEnterpriseBase() {
+	for (const candidate of traeCliAuthCandidates()) {
+		let document;
+		try {
+			document = JSON.parse(readFileSync(candidate.path, "utf8"));
+		} catch {
+			continue;
+		}
+		if (typeof document !== "object" || document === null || Array.isArray(document)) continue;
+		const value = typeof document["trae"] === "object" && document["trae"] !== null ? document["trae"] : document;
+		const endpoints = typeof value["endpoints"] === "object" && value["endpoints"] !== null ? value["endpoints"] : {};
+		const tenant = typeof value["tenant"] === "object" && value["tenant"] !== null ? value["tenant"] : {};
+		for (const host of [endpoints["api_base_url"], tenant["proxy_domain"]]) {
+			if (typeof host === "string" && TRAE_CN_ENTERPRISE_HOST_RE.test(host)) return host.replace(/\/+$/, "");
+		}
+	}
+}
 function readTraeCnGatewayCache(cachePath) {
 	try {
 		const cached = JSON.parse(readFileSync(cachePath, "utf8"));
@@ -917,7 +993,7 @@ function detectTraeCnEnterpriseBase() {
 	// hit can never hide an account switch, and a personal-account start does not
 	// re-read its (possibly huge) session logs on every Pi launch.
 	if (generation !== void 0 && cached?.generation === generation) return cached.base;
-	if (generation === void 0) return cached?.base;
+	if (generation === void 0) return traeCliAuthEnterpriseBase() ?? cached?.base;
 	let base;
 	for (const session of sessions) {
 		let text;
@@ -1238,8 +1314,9 @@ var TraeCredentialStore = class {
 		const credentials = [...desktop.filter((credential) => this.matchesRegion(credential))];
 		for (const own of await this.readOwns()) {
 			if (!this.matchesRegion(own)) continue;
-			if (credentials.some((credential) => traeAccountId(credential) === traeAccountId(own))) continue;
-			credentials.push(own);
+			const at = credentials.findIndex((credential) => traeAccountId(credential) === traeAccountId(own));
+			if (at === -1) credentials.push(own);
+			else if (own.expiresAtMs > credentials[at].expiresAtMs) credentials[at] = own;
 		}
 		return credentials;
 	}
@@ -1285,7 +1362,17 @@ var TraeCredentialStore = class {
 	/** Parse one candidate file's text into a credential, or throw. */
 	credentialFrom(candidate, text) {
 		let credential;
-		if (candidate.source === "cli") {
+		if (candidate.source === "cli-auth") {
+			const parsed = parseTraeCliAuthDocument(text);
+			credential = normalizeTraeCredential({
+				token: parsed.accessToken,
+				userId: parsed.userId,
+				host: parsed.host,
+				userRegion: parsed.userRegion,
+				account: parsed.accountName === void 0 ? void 0 : { username: parsed.accountName },
+				expiredAt: parsed.expiresAtMs
+			}, candidate.edition, "cli-auth");
+		} else if (candidate.source === "cli") {
 			if (regionOfEdition(candidate.edition) !== "cn") throw new Error(`Trae CLI tokens are only verified for the CN region; ${candidate.edition} CLI homes are not supported yet`);
 			const claims = parseTraeCliToken(text);
 			credential = normalizeTraeCredential({
@@ -1303,7 +1390,9 @@ var TraeCredentialStore = class {
 		const failures = [];
 		for (const candidate of this.candidates()) try {
 			const credential = this.credentialFrom(candidate, await readFile(candidate.path, "utf8"));
-			if (!credentials.some((existing) => traeAccountId(existing) === traeAccountId(credential))) credentials.push(credential);
+			const at = credentials.findIndex((existing) => traeAccountId(existing) === traeAccountId(credential));
+			if (at === -1) credentials.push(credential);
+			else if (credential.expiresAtMs > credentials[at].expiresAtMs) credentials[at] = credential;
 		} catch (error) {
 			const code = typeof error === "object" && error !== null && "code" in error ? error.code : void 0;
 			failures.push({
@@ -1333,6 +1422,14 @@ var TraeCredentialStore = class {
 		return copies;
 	}
 	async refreshNow(credential) {
+		// The CLI owns this file and refreshes it in place. Exchanging its refresh
+		// token here could rotate a token the CLI still holds on disk (the refresh
+		// response carries a new RefreshToken), silently breaking the user's CLI
+		// sign-in. Read whatever the CLI last wrote; never mint a parallel token.
+		if (credential.source === "cli-auth") {
+			if (credential.expiresAtMs > Date.now() + 3e4) return credential;
+			throw new Error("trae: CLI sign-in has expired; run the Trae CLI once to refresh it");
+		}
 		if (credential.refreshToken === void 0 || credential.refreshExpiresAtMs !== void 0 && credential.refreshExpiresAtMs <= Date.now()) {
 			if (credential.expiresAtMs > Date.now() + 3e4) return credential;
 			throw new Error("trae: access token expired and no valid refresh token is available; sign in again in Trae");
