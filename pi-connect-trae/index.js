@@ -699,6 +699,11 @@ export default async function activate(pi) {
   // Failures surface through `ctx.ui.notify` rather than the console: writing
   // to stderr while the TUI owns the screen prints over the input line, which
   // is what "打开 cli 时在输入栏弹出加载信息" was.
+  // One warning per session for a tenant catalogue that could not be read: an
+  // empty `trae` list is otherwise indistinguishable from "this tenant has no
+  // enterprise model", and the usual cause (the desktop client is not where we
+  // looked, so its envelope key cannot be derived) is actionable.
+  let enterpriseWarned = false;
   pi.on?.("session_start", async (_event, ctx) => {
     await Promise.all(
       stacks.map(async (stack) => {
@@ -717,7 +722,21 @@ export default async function activate(pi) {
           // nothing to discover). Now that the account exists, pick up the
           // tenant catalog; the TTL/backoff keeps this a no-op when activation
           // already landed it.
-          if (stack.region === "cn") void enterprise?.refresh();
+          if (stack.region === "cn" && enterprise !== undefined) {
+            void enterprise.refresh().then(() => {
+              if (enterpriseWarned) return;
+              if (enterprise.failure === undefined) return;
+              if (enterprise.catalogModels(TRAE_PROVIDERS.cn).length > 0) return;
+              enterpriseWarned = true;
+              const reason = enterprise.failure instanceof Error ? enterprise.failure.message : String(enterprise.failure);
+              ctx?.ui?.notify?.(
+                `Trae 企业内置模型未加载：${reason}\n` +
+                  "需要本机安装 Trae CN 桌面客户端（3.4.x 起从 ai_agent.dll 取封套密钥）；" +
+                  "装在非默认目录时可用 TRAE_CN_APP_ROOT 指向安装目录，然后 /reload。",
+                "warning",
+              );
+            });
+          }
         } catch (error) {
           logger.warn(`trae ${stack.region}: shim/catalog warm-up failed`, error);
           ctx?.ui?.notify?.(`Trae ${stack.region}: 预热失败，模型可能不可用（${error?.message ?? error}）`, "warning");

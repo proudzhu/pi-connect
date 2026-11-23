@@ -143,9 +143,17 @@ trae                      <企业内置显示名>              1.0M     32.8K   
 
 - **密钥只在本进程内存里。** 目录里的 `custom_config.ak` 是 Trae 原生凭据封套
   （`base64(nonce[12] || AES-256-GCM 密文 || tag[16])`），key/AAD 从本机 Trae CN 客户端的
-  `modules/ai-agent/{harness,ai_agent}.dll` 标记字节派生（只读标记，不碰客户端自己的凭据）。
+  `modules/ai-agent/ai_agent.dll` 标记字节派生（只读标记，不碰客户端自己的凭据）。
   解封套发生在**发现目录时**（冷启动首次发现或快照过期后的刷新），解出的明文只留在本进程内存；
   落盘快照永远只有元数据。
+- **客户端装在哪儿都能找到。** 桌面版默认装在 `%LOCALAPPDATA%\Programs\Trae CN`，但安装程序
+  允许改目录（例如 `D:\Program Files\Trae.CN`），所以先读注册表 Uninstall 项里的
+  `InstallLocation`（HKCU / HKLM / WOW6432Node），再退回默认路径扫；都不对时用环境变量
+  `TRAE_CN_APP_ROOT` 直接指向安装目录。
+- **两种 DLL 布局都支持。** 2.3.x 在 `ai_agent.dll` 里放 `key(64 hex) + AAD(10 位数字) + salt(20 hex)`，
+  并在 `harness.dll` 的 `key too shortrandom too short` panic 串前再放一份 `key + salt`；
+  3.4.x 去掉了 `harness.dll` 那份，`ai_agent.dll` 自己就够。插件以 `ai_agent.dll` 为准，
+  `harness.dll` 存在时只用来交叉校验（两份不一致说明 DLL 版本不匹配，宁可报错也不发错 key）。
 - **首帧不阻塞列表。** 快照里没有 key，所以冷启动后的首个请求需要在 `stream`/`streamSimple`
   里等一次解封：这两个钩子必须同步返回，插件用一个 deferred 流先把事件转发出来，同一进程
   后续请求直接同步命中。
@@ -160,13 +168,15 @@ trae                      <企业内置显示名>              1.0M     32.8K   
   `401 apikey is empty`；插件在解析凭据时把 bearer 头一并交给 Pi。
 - **与 SOLO 模型互不影响。** 个人额度用尽时 SOLO 行回 `4222`，企业内置行照常；反过来租户目录
   读取失败（没装桌面版、DLL 布局变了、租户接口抖动）只跳过企业模型，`trae` 供应商不受影响；
-  已注册的企业行在失败时保留上一份快照，不会中途消失。
+  已注册的企业行在失败时保留上一份快照，不会中途消失。失败且列表里一条企业行都没有时，
+  会话启动会弹一次 `ctx.ui.notify` 说明原因（默认日志静默，开 `PI_CONNECT_DEBUG=1` 才进 stderr）。
 - **思考档位保守声明**：租户目录没有可靠的思考档位信息，故 `reasoning: false`（与 OMP 适配层一致）。
 - **失败退避**：一次发现失败后 60 秒内不再重扫 DLL（否则每个请求都要读几百 MB），显式刷新不受限。
   但显式的模型刷新（`refreshModels`）不会强制重扫企业目录：它仍按快照 TTL 走，否则每次点刷新
   都要扫一遍客户端（约 6 秒）；SOLO 目录本身仍是立即刷新。
-- **只支持 Windows / macOS。** DLL 标记只在 Windows 安装（`%LOCALAPPDATA%\Programs\Trae CN*`）与
-  macOS 的 `Trae CN.app` 里探测；Linux 上没有对应布局，企业内置模型安静跳过，SOLO 模型不受影响。
+- **只支持 Windows / macOS。** DLL 标记只在 Windows 安装（注册表 `InstallLocation`，或默认的
+  `%LOCALAPPDATA%\Programs\Trae CN*`，或 `TRAE_CN_APP_ROOT`）与 macOS 的 `Trae CN.app` 里探测；
+  Linux 上没有对应布局，企业内置模型安静跳过，SOLO 模型不受影响。
 - **同一份目录也给 OMP 适配层用。** `provider.enterprise` 把这份目录（id 分配、快照、TTL、key 缓存、
   按模型分发）暴露给 `omp-connect-trae`，适配层只做合并/转发，不会自己再发现一次租户目录。
 

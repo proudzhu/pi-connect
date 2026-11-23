@@ -11,13 +11,18 @@
  *      context window (Anthropic rejects the latter);
  *   4. the native scanner still finds the marker when it (or the key before it)
  *      spans a 1 MiB read boundary, and rejects a missing or duplicated one;
- *   5. one unusable row costs only that row, never the tenant's whole list.
+ *   5. one unusable row costs only that row, never the tenant's whole list;
+ *   6. the credential profile is derived from whichever client layout is
+ *      installed — 3.4.x keeps the key/AAD/salt in `ai_agent.dll` only, older
+ *      builds repeat it in `harness.dll` and are cross-checked — and the app
+ *      root comes from the installer's registry entry, not just the default
+ *      `%LOCALAPPDATA%\Programs` path.
  *
  * Run with: node pi-connect-trae/test-enterprise-models.cjs
  */
 const assert = require("node:assert/strict");
 const { createCipheriv, randomBytes } = require("node:crypto");
-const { mkdtempSync, writeFileSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -38,6 +43,41 @@ const check = async (name, fn) => {
   passed += 1;
   console.log(`  ok ${name}`);
 };
+
+const AI_AGENT_MARKER = "apps\\icube_server_rs\\crates\\llm-client\\src\\crypto\\crypto.rs";
+const HARNESS_MARKER = "key too shortrandom too short";
+
+/**
+ * A fake Trae CN install with the credential markers in place.
+ *
+ * `ai_agent.dll` carries `keyHex(64) + aad(10 digits) + saltHex(20)` in front of
+ * the crypto module's source path, which is the whole envelope key material in
+ * the 3.4.x layout. `harness: true` adds the older `harness.dll` copy holding
+ * `keyHex(64) + saltHex(20)` in front of its panic string.
+ */
+function fakeClient(options = {}) {
+  const keyHex = options.keyHex ?? "11".repeat(16) + "22".repeat(16);
+  const saltHex = options.saltHex ?? "0a0b0c0d0e0f10111213";
+  const aadText = options.aadText ?? "1234567890";
+  const root = mkdtempSync(join(tmpdir(), "trae-app-"));
+  const moduleRoot = join(root, "modules", "ai-agent");
+  mkdirSync(moduleRoot, { recursive: true });
+  writeFileSync(
+    join(moduleRoot, "ai_agent.dll"),
+    Buffer.from(`${keyHex}${aadText}${saltHex}${AI_AGENT_MARKER}`, "ascii"),
+  );
+  if (options.harness === true) {
+    const harnessKey = options.harnessKeyHex ?? keyHex;
+    writeFileSync(
+      join(moduleRoot, "harness.dll"),
+      Buffer.from(`${harnessKey}${saltHex}${HARNESS_MARKER}`, "ascii"),
+    );
+  }
+  const expectedKey = Buffer.from(keyHex, "hex");
+  const salt = Buffer.from(saltHex, "hex");
+  for (let index = 0; index < 8; index += 1) expectedKey[index] ^= salt[index];
+  return { root, expectedKey, aadText };
+}
 
 (async () => {
   const { parseEnterpriseModels } = await import(MODULE);
@@ -187,6 +227,63 @@ const check = async (name, fn) => {
       },
       /ambiguous/,
     );
+  });
+
+  await check("the profile is derived from ai_agent.dll alone (3.4.x layout)", async () => {
+    const { readNativeCredentialProfile, decodeEnterpriseKey } = await import(MODULE);
+    const layout = fakeClient();
+    const profile = readNativeCredentialProfile({ appRoots: [layout.root] });
+    assert.deepEqual(profile.key, layout.expectedKey);
+    assert.equal(profile.aad.toString("ascii"), layout.aadText);
+    assert.equal(profile.appRoot, layout.root);
+    // The derived profile is the one the tenant catalog is sealed with.
+    const ak = envelope("provider-key-12345", layout.expectedKey, profile.aad);
+    assert.equal(decodeEnterpriseKey(ak, profile), "provider-key-12345");
+  });
+
+  await check("older clients that repeat the key in harness.dll are cross-checked", async () => {
+    const { readNativeCredentialProfile } = await import(MODULE);
+    const layout = fakeClient({ harness: true });
+    const profile = readNativeCredentialProfile({ appRoots: [layout.root] });
+    assert.deepEqual(profile.key, layout.expectedKey);
+    // A harness copy that disagrees means the DLLs are mismatched: refuse.
+    const mismatched = fakeClient({ harness: true, harnessKeyHex: "ab".repeat(32) });
+    assert.throws(
+      () => readNativeCredentialProfile({ appRoots: [mismatched.root] }),
+      /do not agree across DLLs/,
+    );
+  });
+
+  await check("an install outside %LOCALAPPDATA%\\Programs is found through the registry", async () => {
+    const { windowsTraeInstallLocations, traeAppRoots } = await import(MODULE);
+    const regOutput = [
+      "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{1111}",
+      "    DisplayName    REG_SZ    TRAE CN (User)",
+      "    InstallLocation    REG_SZ    D:\\Program Files\\Trae.CN\\",
+      "",
+      "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{2222}",
+      "    DisplayName    REG_SZ    Some Other App",
+      "    InstallLocation    REG_SZ    C:\\Other\\",
+      "",
+    ].join("\r\n");
+    const fakeExec = () => regOutput;
+    assert.deepEqual(windowsTraeInstallLocations(fakeExec), ["D:\\Program Files\\Trae.CN\\"]);
+    const roots = traeAppRoots("win32", "C:\\Users\\someone", { LOCALAPPDATA: "C:\\Users\\someone\\AppData\\Local" }, fakeExec);
+    assert.equal(roots[0], join("D:\\Program Files\\Trae.CN\\", "resources", "app"));
+    // An unreadable hive must not cost the other candidates.
+    assert.deepEqual(windowsTraeInstallLocations(() => { throw new Error("denied"); }), []);
+  });
+
+  await check("TRAE_CN_APP_ROOT wins over every probe", async () => {
+    const { traeAppRoots } = await import(MODULE);
+    const roots = traeAppRoots("win32", "C:\\Users\\someone", {
+      LOCALAPPDATA: "C:\\Users\\someone\\AppData\\Local",
+      TRAE_CN_APP_ROOT: "E:\\Custom\\Trae",
+      ProgramFiles: "C:\\Program Files",
+    }, () => {
+      throw new Error("no registry");
+    });
+    assert.equal(roots[0], join("E:\\Custom\\Trae", "resources", "app"));
   });
 
   console.log(`\n${passed} assertions passed`);

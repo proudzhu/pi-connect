@@ -85,14 +85,33 @@ pi-connect/                            (仓库根：npm workspaces)
 
 ## 安装
 
+**推荐做法：把仓库里的包目录注册为本地包（不复制）**，这样 `git pull` 之后就生效，
+不必再手动拷贝：Pi 对本地包只记录路径，启动 / `/reload` 时直接从该路径加载资源。
+
 ```powershell
-# 已安装：~/.pi/agent/extensions/{pi-connect-qoder,pi-connect-trae}/
-# 重新安装（从本仓库根目录）：
-Copy-Item pi-connect-qoder  $env:USERPROFILE\.pi\agent\extensions\pi-connect-qoder -Recurse -Force
-Copy-Item pi-connect-trae   $env:USERPROFILE\.pi\agent\extensions\pi-connect-trae  -Recurse -Force
+# 从本仓库根目录执行一次（写入 ~/.pi/agent/settings.json 的 packages 列表）
+pi install ~/pi-connect/pi-connect-trae
+pi install ~/pi-connect/pi-connect-qoder      # 用到 Qoder 时再装
+
+pi list        # 应看到 ..\..\pi-connect\pi-connect-trae -> C:\Users\<你>\pi-connect\pi-connect-trae
 ```
 
-Pi 启动时自动发现 `~/.pi/agent/extensions/` 下的扩展（目录级 `package.json` 的 `pi.extensions` 清单）。
+之后的更新流程只有两步：
+
+```powershell
+cd ~/pi-connect
+git pull          # 或本地改动后重启 Pi
+```
+
+Pi 下次启动（或在 TUI 里 `/reload`）读到的就是仓库里的最新代码，**没有第二份副本需要同步**。
+
+> 旧做法是 `Copy-Item ... ~/.pi/agent/extensions/pi-connect-trae`，那会生成一份独立副本，
+> `git pull` 之后必须重新拷贝（且容易忘，出现“代码已修好但 Pi 还在跑旧版”）。
+> 若曾用过该做法，先删掉 `~/.pi/agent/extensions/pi-connect-trae` —— 同一扩展同时出现在
+> `extensions/` 与 `packages` 里会注册两次。
+
+Pi 启动时还会自动发现 `~/.pi/agent/extensions/` 下的扩展（目录级 `package.json` 的 `pi.extensions` 清单），
+这条路径适合临时试验，不适合长期跟仓库。
 
 ### 从 npm 包安装
 
@@ -144,8 +163,9 @@ omp -p "Reply with exactly: ok" --model trae/DeepSeek-V4.1-Flash
   （`provider.enterprise`：id 分配、快照、TTL、key 缓存），不会自己再发现一遍租户目录，
   也不会再扫一遍客户端 DLL。
 
-两边都复用同一套解密：从本机 Trae CN 客户端的 DLL 派生原生凭据封套的 key/AAD，在内存中解开
-`custom_config.ak`，明文 key 不落盘。`traecli models` 可用来核对账户当前可用的模型名。
+两边都复用同一套解密：从本机 Trae CN 客户端的 DLL 派生原生凭据封套的 key/AAD（桌面版安装目录
+先按注册表 `InstallLocation` 找，找不到才回默认路径；也可用 `TRAE_CN_APP_ROOT` 指定），在内存中
+解开 `custom_config.ak`，明文 key 不落盘。`traecli models` 可用来核对账户当前可用的模型名。
 
 注意：
 

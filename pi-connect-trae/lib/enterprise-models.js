@@ -22,8 +22,9 @@
  */
 import { closeSync, existsSync, openSync, readSync } from "node:fs";
 import { createDecipheriv } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   REGION_GATEWAYS,
   TraeCredentialStore,
@@ -90,15 +91,89 @@ export function findMarkerPrefix(file, marker, prefixBytes) {
   return candidates[0];
 }
 
+/**
+ * Install directories the Trae CN installer registered for this user.
+ *
+ * The default per-user location is `%LOCALAPPDATA%\Programs\Trae CN`, but the
+ * installer honours a custom directory (`D:\Program Files\Trae.CN` on the
+ * machine this was reported from). Probing only the default path therefore
+ * failed on an installed client and made every enterprise row disappear, so the
+ * registry — where the installer always records the real location — is read
+ * first. `reg.exe` is spawned at most once per discovery, which only happens on
+ * accounts whose tenant actually publishes enterprise models.
+ */
+export function windowsTraeInstallLocations(execFileSyncImpl = execFileSync) {
+  const hives = [
+    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    "HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+  ];
+  const locations = [];
+  for (const hive of hives) {
+    let output;
+    try {
+      output = execFileSyncImpl("reg.exe", ["query", hive, "/s"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    } catch {
+      // Missing hive (32-bit view on ARM, no access): just no candidates.
+      continue;
+    }
+    let record = undefined;
+    const records = [];
+    for (const line of String(output).split(/\r?\n/)) {
+      if (/^[^\s]/.test(line)) {
+        record = {};
+        records.push(record);
+        continue;
+      }
+      if (record === undefined || line.trim() === "") continue;
+      const value = /^\s+(\S+)\s+REG_\w+\s+(.*)$/.exec(line);
+      if (value === null) continue;
+      record[value[1].toLowerCase()] = value[2].trim();
+    }
+    for (const item of records) {
+      const name = item.displayname ?? "";
+      if (!/trae/i.test(name)) continue;
+      const location = (item.installlocation ?? "").replace(/^"|"$/g, "").trim();
+      if (location !== "") {
+        locations.push(location);
+        continue;
+      }
+      // Some installers only record the executable (`DisplayIcon`).
+      const icon = (item.displayicon ?? "").replace(/^"|"$/g, "").replace(/,\d+$/, "").trim();
+      if (icon !== "") locations.push(dirname(icon));
+    }
+  }
+  return [...new Set(locations)];
+}
+
 /** Installed Trae app roots to probe, most likely first. */
-function traeAppRoots(platform = process.platform, home = homedir(), env = process.env) {
+export function traeAppRoots(platform = process.platform, home = homedir(), env = process.env, execFileSyncImpl = execFileSync) {
   const roots = [];
   if (platform === "win32") {
+    // Explicit override, for an install the registry does not describe.
+    const override = typeof env.TRAE_CN_APP_ROOT === "string" ? env.TRAE_CN_APP_ROOT.trim() : "";
+    if (override !== "") {
+      roots.push(override.endsWith("app") ? override : join(override, "resources", "app"));
+    }
+    for (const location of windowsTraeInstallLocations(execFileSyncImpl)) {
+      roots.push(join(location, "resources", "app"));
+    }
     const localRoots = [env.LOCALAPPDATA, join(home, "AppData", "Local")].filter(
+      (value, index, all) => typeof value === "string" && value !== "" && all.indexOf(value) === index,
+    );
+    const programRoots = [env.ProgramFiles, env.ProgramW6432, env["ProgramFiles(x86)"]].filter(
       (value, index, all) => typeof value === "string" && value !== "" && all.indexOf(value) === index,
     );
     for (const root of localRoots) {
       for (const name of traeWindowsAppNames("cn")) roots.push(join(root, "Programs", name, "resources", "app"));
+    }
+    for (const root of programRoots) {
+      for (const name of traeWindowsAppNames("cn")) roots.push(join(root, name, "resources", "app"));
     }
   } else if (platform === "darwin") {
     roots.push(join("/Applications", "Trae CN.app", "Contents", "Resources", "app"));
@@ -114,20 +189,26 @@ export function readNativeCredentialProfile(options = {}) {
     const moduleRoot = join(root, "modules", "ai-agent");
     const harnessFile = join(moduleRoot, "harness.dll");
     const aiAgentFile = join(moduleRoot, "ai_agent.dll");
-    if (!existsSync(harnessFile) || !existsSync(aiAgentFile)) continue;
+    if (!existsSync(aiAgentFile)) continue;
     try {
-      const harness = findMarkerPrefix(harnessFile, HARNESS_MARKER, HARNESS_PREFIX_BYTES);
+      // The 94-byte run in front of the crypto module's own source path is
+      // self-describing: key (64 hex) + AAD (10 digits) + salt (20 hex).
       const aiAgent = findMarkerPrefix(aiAgentFile, AI_AGENT_MARKER, AI_AGENT_PREFIX_BYTES);
-      const h = harness.toString("ascii");
       const a = aiAgent.toString("ascii");
-      if (!HARNESS_SHAPE.test(h) || !AI_AGENT_SHAPE.test(a)) {
-        throw new Error("credential markers have an unexpected shape");
+      if (!AI_AGENT_SHAPE.test(a)) throw new Error("credential markers have an unexpected shape");
+      // Builds up to ~2.3.x repeated the key+salt in front of harness.dll's
+      // `key too shortrandom too short` panic string; 3.4.x dropped that copy,
+      // so harness.dll is optional and only cross-checked when it still has it.
+      const harness = existsSync(harnessFile) ? optionalMarkerPrefix(harnessFile, HARNESS_MARKER, HARNESS_PREFIX_BYTES) : undefined;
+      if (harness !== undefined) {
+        const h = harness.toString("ascii");
+        if (!HARNESS_SHAPE.test(h)) throw new Error("credential markers have an unexpected shape");
+        if (a.slice(0, 64) !== h.slice(0, 64) || a.slice(74, 94) !== h.slice(64, 84)) {
+          throw new Error("credential markers do not agree across DLLs");
+        }
       }
-      if (a.slice(0, 64) !== h.slice(0, 64) || a.slice(74, 94) !== h.slice(64, 84)) {
-        throw new Error("credential markers do not agree across DLLs");
-      }
-      const key = Buffer.from(h.slice(0, 64), "hex");
-      const salt = Buffer.from(h.slice(64, 84), "hex");
+      const key = Buffer.from(a.slice(0, 64), "hex");
+      const salt = Buffer.from(a.slice(74, 94), "hex");
       for (let index = 0; index < 8; index += 1) key[index] ^= salt[index];
       salt.fill(0);
       return { key, aad: Buffer.from(a.slice(64, 74), "ascii"), appRoot: root };
@@ -138,6 +219,21 @@ export function readNativeCredentialProfile(options = {}) {
   throw new Error(
     `enterprise models: no usable Trae CN install (${errors.join("; ") || "no resources/app/modules/ai-agent"})`,
   );
+}
+
+/**
+ * Same as `findMarkerPrefix`, but `undefined` when the marker is absent.
+ *
+ * A newer client build than the one we know is not an error: the envelope only
+ * needs the `ai_agent.dll` copy. An *ambiguous* marker still is one.
+ */
+function optionalMarkerPrefix(file, marker, prefixBytes) {
+  try {
+    return findMarkerPrefix(file, marker, prefixBytes);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("marker not found")) return undefined;
+    throw error;
+  }
 }
 
 /** Decrypt one `custom_config.ak` envelope with the derived profile. */
