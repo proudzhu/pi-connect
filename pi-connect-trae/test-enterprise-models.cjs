@@ -29,6 +29,7 @@ const { join } = require("node:path");
 const { pathToFileURL } = require("node:url");
 
 const MODULE = pathToFileURL(join(__dirname, "lib", "enterprise-models.js")).href;
+const TRAE_CORE = pathToFileURL(join(__dirname, "lib", "trae-core.js")).href;
 
 /** Produce the same envelope the Trae native client writes into `custom_config.ak`. */
 function envelope(plaintext, key, aad, nonce = randomBytes(12)) {
@@ -99,6 +100,119 @@ function fakeClient(options = {}) {
   const salt = Buffer.from(saltHex, "hex");
   for (let index = 0; index < 8; index += 1) expectedKey[index] ^= salt[index];
   return { root, expectedKey, aadText };
+}
+
+/**
+ * A minimal ELF64 executable shaped like the Linux Trae CLI: the credential
+ * helper's code in `.text` (movabs prefix store, two 16-byte key-block loads,
+ * a 10-byte AAD `lea`), those constants in `.rodata`, and a `.symtab` naming
+ * the helper. Mirrors `traex_model_gateway::custom_model_ak`.
+ */
+function fakeCli(options = {}) {
+  const prefix = options.prefix ?? randomBytes(8);
+  const tail = options.tail ?? "lkln0qs2tuxyjk9ln0qs2tu5";
+  const aadText = options.aadText ?? "1741255278";
+  const TEXT = 0x1000;
+  const RODATA = 0x2000;
+  const SYMTAB = 0x3000;
+  const STRTAB = 0x4000;
+  const SHSTRTAB = 0x5000;
+  const SHTABLE = 0x6000;
+  const AAD = RODATA + 32;
+
+  const code = [];
+  const at = () => TEXT + code.reduce((total, part) => total + part.length, 0);
+  const movups = (target) => {
+    const instruction = Buffer.alloc(7);
+    instruction[0] = 0x0f;
+    instruction[1] = 0x10;
+    instruction[2] = 0x05;
+    instruction.writeInt32LE(target - (at() + 7), 3);
+    return instruction;
+  };
+  code.push(movups(RODATA), Buffer.from([0x0f, 0x29, 0x44, 0x24, 0x30]));
+  code.push(movups(RODATA + 16), Buffer.from([0x0f, 0x29, 0x44, 0x24, 0x40]));
+  const movabs = Buffer.alloc(10);
+  movabs[0] = 0x48;
+  movabs[1] = 0xb8;
+  prefix.copy(movabs, 2);
+  code.push(movabs, Buffer.from([0x48, 0x89, 0x44, 0x24, 0x30]));
+  const lea = Buffer.alloc(7);
+  lea[0] = 0x48;
+  lea[1] = 0x8d;
+  lea[2] = 0x0d;
+  lea.writeInt32LE(AAD - (at() + 7), 3);
+  code.push(lea, Buffer.from([0x41, 0xb8, 0x0a, 0x00, 0x00, 0x00, 0xc3]));
+  const text = Buffer.concat(code);
+
+  const keyBlock = Buffer.concat([Buffer.from("f4gh7jk9", "latin1"), Buffer.from(tail, "latin1")]);
+  const rodata = Buffer.concat([keyBlock, Buffer.from(aadText, "ascii")]);
+
+  const helper = options.helper ?? "_ZN19traex_model_gateway15custom_model_ak28decrypt_custom_model_api_key17h0123456789abcdefE";
+  const strtab = Buffer.from(`\0${helper}\0`, "latin1");
+  const symbol = Buffer.alloc(24);
+  symbol.writeUInt32LE(1, 0);
+  symbol[4] = 0x12; // STT_FUNC, STB_GLOBAL
+  symbol.writeUInt16LE(1, 6);
+  symbol.writeBigUInt64LE(BigInt(TEXT), 8);
+  symbol.writeBigUInt64LE(BigInt(text.length), 16);
+  const symtab = Buffer.concat([Buffer.alloc(24), symbol]);
+
+  const sectionNames = options.stripped === true
+    ? ["", ".text", ".rodata", ".shstrtab"]
+    : ["", ".text", ".rodata", ".symtab", ".strtab", ".shstrtab"];
+  const shstrtab = Buffer.concat(sectionNames.map((name) => Buffer.from(`${name}\0`, "latin1")));
+  const nameOffset = (name) => shstrtab.indexOf(Buffer.from(`${name}\0`, "latin1"));
+
+  const image = Buffer.alloc(SHTABLE + sectionNames.length * 64);
+  const ident = image.subarray(0, 16);
+  ident.writeUInt32BE(0x7f454c46, 0);
+  ident[4] = 2; // ELFCLASS64
+  ident[5] = 1; // little-endian
+  ident[6] = 1;
+  image.writeUInt16LE(2, 16); // ET_EXEC
+  image.writeUInt16LE(0x3e, 18); // x86-64
+  image.writeUInt32LE(1, 20);
+  image.writeBigUInt64LE(BigInt(SHTABLE), 0x28);
+  image.writeUInt16LE(64, 0x34); // e_ehsize
+  image.writeUInt16LE(64, 0x3a); // e_shentsize
+  image.writeUInt16LE(sectionNames.length, 0x3c); // e_shnum
+  image.writeUInt16LE(sectionNames.length - 1, 0x3e); // e_shstrndx
+
+  const section = (index, name, type, flags, address, offset, size, link, info, align, entrySize) => {
+    const head = SHTABLE + index * 64;
+    image.writeUInt32LE(nameOffset(name), head);
+    image.writeUInt32LE(type, head + 4);
+    image.writeBigUInt64LE(BigInt(flags), head + 8);
+    image.writeBigUInt64LE(BigInt(address), head + 0x10);
+    image.writeBigUInt64LE(BigInt(offset), head + 0x18);
+    image.writeBigUInt64LE(BigInt(size), head + 0x20);
+    image.writeUInt32LE(link, head + 0x28);
+    image.writeUInt32LE(info, head + 0x2c);
+    image.writeBigUInt64LE(BigInt(align), head + 0x30);
+    image.writeBigUInt64LE(BigInt(entrySize), head + 0x38);
+  };
+  section(1, ".text", 1, 6, TEXT, TEXT, text.length, 0, 0, 16, 0);
+  section(2, ".rodata", 1, 2, RODATA, RODATA, rodata.length, 0, 0, 16, 0);
+  if (options.stripped === true) {
+    section(3, ".shstrtab", 3, 0, 0, SHSTRTAB, shstrtab.length, 0, 0, 1, 0);
+  } else {
+    section(3, ".symtab", 2, 0, 0, SYMTAB, symtab.length, 4, 1, 8, 24);
+    section(4, ".strtab", 3, 0, 0, STRTAB, strtab.length, 0, 0, 1, 0);
+    section(5, ".shstrtab", 3, 0, 0, SHSTRTAB, shstrtab.length, 0, 0, 1, 0);
+  }
+
+  text.copy(image, TEXT);
+  rodata.copy(image, RODATA);
+  if (options.stripped !== true) {
+    symtab.copy(image, SYMTAB);
+    strtab.copy(image, STRTAB);
+  }
+  shstrtab.copy(image, SHSTRTAB);
+
+  const file = join(mkdtempSync(join(tmpdir(), "trae-cli-")), "traex");
+  writeFileSync(file, image);
+  return { file, key: Buffer.concat([prefix, Buffer.from(tail, "latin1")]), aadText };
 }
 
 (async () => {
@@ -397,6 +511,97 @@ function fakeClient(options = {}) {
       throw new Error("no registry");
     });
     assert.equal(roots[0], join("E:\\Custom\\Trae", "resources", "app"));
+  });
+
+  await check("the Trae CLI's own constants open the tenant envelope (Linux)", async () => {
+    const { readCliCredentialProfile, decodeEnterpriseKey } = await import(MODULE);
+    const layout = fakeCli();
+    const ak = envelope("provider-key-12345", layout.key, Buffer.from(layout.aadText, "ascii"));
+    const profile = readCliCredentialProfile({ cliBinaries: [layout.file], ak });
+    assert.deepEqual(profile.key, layout.key);
+    assert.equal(profile.aad.toString("ascii"), layout.aadText);
+    assert.equal(profile.cliBinary, layout.file);
+    assert.equal(decodeEnterpriseKey(ak, profile), "provider-key-12345");
+    // Without a sample envelope the layout must still be unambiguous.
+    const unverified = readCliCredentialProfile({ cliBinaries: [layout.file] });
+    assert.deepEqual(unverified.key, layout.key);
+  });
+
+  await check("a stripped Trae CLI yields only envelope-verified constants", async () => {
+    const { readCliCredentialProfile, decodeEnterpriseKey } = await import(MODULE);
+    const layout = fakeCli({ stripped: true });
+    const ak = envelope("provider-key-12345", layout.key, Buffer.from(layout.aadText, "ascii"));
+    const profile = readCliCredentialProfile({ cliBinaries: [layout.file], ak });
+    assert.deepEqual(profile.key, layout.key);
+    assert.equal(profile.aad.toString("ascii"), layout.aadText);
+    assert.equal(profile.cliBinary, layout.file);
+    assert.equal(decodeEnterpriseKey(ak, profile), "provider-key-12345");
+    const unverified = readCliCredentialProfile({ cliBinaries: [layout.file] });
+    assert.deepEqual(unverified.key, layout.key);
+    const wrong = envelope("provider-key-12345", randomBytes(32), Buffer.from(layout.aadText, "ascii"));
+    assert.throws(
+      () => readCliCredentialProfile({ cliBinaries: [layout.file], ak: wrong }),
+      /no credential constant opens the tenant envelope/,
+    );
+  });
+
+  await check("CLI candidates honour TRAE_CLI_BIN, TRAECLI_HOME and XDG_DATA_HOME", async () => {
+    const { traeCliBinaryCandidates } = await import(MODULE);
+    assert.equal(
+      traeCliBinaryCandidates("linux", "/home/u", { TRAE_CLI_BIN: "/opt/traex" })[0],
+      "/opt/traex",
+    );
+    assert.equal(
+      traeCliBinaryCandidates("linux", "/home/u", { TRAECLI_HOME: "/opt/traecli" })[0],
+      join("/opt/traecli", "current", "traex"),
+    );
+    assert.equal(
+      traeCliBinaryCandidates("linux", "/home/u", { XDG_DATA_HOME: "/data" })[0],
+      join("/data", "traecli", "current", "traex"),
+    );
+    assert.equal(
+      traeCliBinaryCandidates("win32", "C:\\Users\\someone", {
+        LOCALAPPDATA: "C:\\Users\\someone\\AppData\\Local",
+      })[0],
+      join("C:\\Users\\someone\\AppData\\Local", "TraeCLI", "current", "traex.exe"),
+    );
+  });
+
+  await check("CLI constants are proven against the envelope, not trusted by shape", async () => {
+    const { readCliCredentialProfile } = await import(MODULE);
+    const layout = fakeCli();
+    // A copy of the same build sealed with another key: the shape matches, the
+    // tag does not, so discovery must not hand the wrong key to a provider.
+    const wrong = envelope("provider-key-12345", randomBytes(32), Buffer.from(layout.aadText, "ascii"));
+    assert.throws(
+      () => readCliCredentialProfile({ cliBinaries: [layout.file], ak: wrong }),
+      /no credential constant opens the tenant envelope/,
+    );
+    // A build whose helper moved is reported, never guessed.
+    const moved = fakeCli({ helper: "_ZN19traex_model_gateway18something_else17h0123456789abcdefE" });
+    assert.throws(
+      () => readCliCredentialProfile({ cliBinaries: [moved.file] }),
+      /credential helper symbol not found/,
+    );
+  });
+
+  await check("a storage.json without a machine id falls back to the CLI identity", async () => {
+    const { resolveTraeIdentity } = await import(TRAE_CORE);
+    const home = mkdtempSync(join(tmpdir(), "trae-home-"));
+    const storage = join(home, "Trae CN", "User", "globalStorage");
+    mkdirSync(storage, { recursive: true });
+    // A leftover Windows profile seen through WSL: present, but no machine id.
+    writeFileSync(join(storage, "storage.json"), JSON.stringify({ "telemetry.devDeviceId": "device-only" }));
+    const candidates = [{ edition: "cn", path: join(storage, "storage.json") }];
+    // Without CLI state the desktop error must stay visible, not be masked.
+    await assert.rejects(
+      resolveTraeIdentity(candidates, "cn", { home, platform: "linux" }),
+      /no stable machine identity/,
+    );
+    mkdirSync(join(home, ".trae-cn"), { recursive: true });
+    const identity = await resolveTraeIdentity(candidates, "cn", { home, platform: "linux" });
+    assert.match(identity.machineId, /^[0-9a-f]{64}$/);
+    assert.match(identity.deviceId, /^[0-9a-f]{32}$/);
   });
 
   console.log(`\n${passed} assertions passed`);

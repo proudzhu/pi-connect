@@ -58,14 +58,17 @@ SOFTWARE.
 `lib/enterprise-models.js` unseals the `custom_config.ak` envelopes that a Trae
 enterprise tenant's catalogue returns. The envelope format
 (`base64(nonce[12] || AES-256-GCM ciphertext || tag[16])`) and the key/AAD
-material are not third-party code: they are read out of the symbols of the
-locally installed Trae CN client (`modules/ai-agent/harness.dll` and
-`ai_agent.dll`, marker bytes only) using the same contract the native client
-uses. Nothing in the client is modified, and no client file is uploaded; the
-plaintext key stays in this process's memory and is never written to the
-on-disk catalogue snapshot (`~/.pi/agent/cache/dsh-connect-trae/enterprise-models.json`).
-The derivation is documented in `test-enterprise-models.cjs` via a synthetic
-round-trip, so the behaviour is verifiable without a Trae installation.
+material are not third-party code: they are read out of the locally installed
+Trae CN client — from `modules/ai-agent/harness.dll` and `ai_agent.dll` marker
+bytes on the desktop, or from the build constants of the `traex` CLI executable
+(`traex_model_gateway::custom_model_ak::decrypt_custom_model_api_key`) when only
+the CLI is installed — using the same contract the native client uses. Nothing
+in the client is modified, and no client file is uploaded; the plaintext key
+stays in this process's memory and is never written to the on-disk catalogue
+snapshot (`~/.pi/agent/cache/dsh-connect-trae/enterprise-models.json`).
+The derivation is documented in `test-enterprise-models.cjs` via synthetic
+round-trips (a DLL layout and an ELF64 CLI image), so the behaviour is
+verifiable without a Trae installation.
 
 Use it only with your own account and only where that is permitted by the terms
 that apply to you.

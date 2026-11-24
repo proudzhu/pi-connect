@@ -58,6 +58,9 @@ pi install npm:@citie114514/pi-connect-trae
 | --- | --- |
 | `TRAE_AUTH_FILE` | 覆盖 `storage.json` 路径（可选） |
 | `PI_TRAE_CN_CHAT_BASE` | 强制指定国内版网关（企业版租户用，见下节） |
+| `TRAE_CN_APP_ROOT` | 桌面版装在非默认目录时指向安装根（取封套密钥用） |
+| `TRAE_CLI_BIN` | 直接指定 `traex` 可执行文件（CLI 装在非默认位置 / 多版本共存时） |
+| `TRAECLI_HOME` | `traex` 的 CLI home（默认 `~/.local/share/traecli`） |
 
 插件自有刷新后的凭据副本存放在 `~/.pi/agent/cache/dsh-connect-trae/`（原 DSH 版放在 DSH home）。
 
@@ -146,7 +149,11 @@ trae                      <企业内置显示名>              1.0M     32.8K   
 
 - **密钥只在本进程内存里。** 目录里的 `custom_config.ak` 是 Trae 原生凭据封套
   （`base64(nonce[12] || AES-256-GCM 密文 || tag[16])`），key/AAD 从本机 Trae CN 客户端的
-  `modules/ai-agent/ai_agent.dll` / `harness.dll` 标记字节派生（只读标记，不碰客户端自己的凭据）。
+  构建常量派生：桌面版读 `modules/ai-agent/ai_agent.dll` / `harness.dll` 的标记字节；
+  只装了 CLI 的机器（Linux 常态）读 `traex` 二进制里
+  `traex_model_gateway::custom_model_ak::decrypt_custom_model_api_key` 的常量
+  （8 字节前缀 + `.rodata` 里 32 字节 key 块的后 24 位 + 10 位 AAD）。两者都只读标记/常量，
+  不碰客户端自己的凭据；CLI 侧的候选 key 必须能真正打开租户下发的封套才会被采用。
   解封套发生在**发现目录时**（冷启动首次发现或快照过期后的刷新），解出的明文只留在本进程内存；
   落盘快照永远只有元数据。
 - **客户端装在哪儿都能找到。** 桌面版默认装在 `%LOCALAPPDATA%\Programs\Trae CN`，但安装程序
@@ -220,9 +227,18 @@ trae                      <企业内置显示名>              1.0M     32.8K   
 - **失败退避**：一次发现失败后 60 秒内不再重扫 DLL（否则每个请求都要读几百 MB），显式刷新不受限。
   但显式的模型刷新（`refreshModels`）不会强制重扫企业目录：它仍按快照 TTL 走，否则每次点刷新
   都要扫一遍客户端（约 6 秒）；SOLO 目录本身仍是立即刷新。
-- **只支持 Windows / macOS。** DLL 标记只在 Windows 安装（注册表 `InstallLocation`，或默认的
-  `%LOCALAPPDATA%\Programs\Trae CN*`，或 `TRAE_CN_APP_ROOT`）与 macOS 的 `Trae CN.app` 里探测；
-  Linux 上没有对应布局，企业内置模型安静跳过，SOLO 模型不受影响。
+- **桌面版与 CLI 两种客户端都支持（含 Linux）。** 桌面版在 Windows（注册表 `InstallLocation`，
+  或默认的 `%LOCALAPPDATA%\Programs\Trae CN*`，或 `TRAE_CN_APP_ROOT`）与 macOS 的
+  `Trae CN.app` 里探测 DLL 标记；没有桌面版时改读 `traex` 的 CLI 安装
+  （`~/.local/share/traecli/current/traex`，或 `TRAECLI_HOME` / `TRAE_CLI_BIN`），
+  因此 Linux 上只有 CLI 也能拿到企业内置模型。`traex` 是 ELF64；有符号表时从 helper
+  符号定位，stripped 版本则流式扫描可执行节区里的相邻指令，再在局部窗口读取指令与
+  `.rodata` 常量，不依赖固定文件偏移；换版本后仍以“能否打开租户封套”作最终校验，
+  读不到就报错、绝不猜 key。
+- **WSL 里残留的 Windows 桌面 profile 不再挡路。** 只有 `%APPDATA%\Trae CN\...\storage.json`
+  而没有 `telemetry.machineId` 时，身份改由 CLI 自己的稳定标识
+  （`~/.trae-cn` / `~/.trae` 下的 CLI 状态）派生；CLI 也没有时才报
+  “no stable machine identity”。
 - **同一份目录也给 OMP 适配层用。** `provider.enterprise` 把这份目录（id 分配、快照、TTL、key 缓存、
   按模型分发）暴露给 `omp-connect-trae`，适配层只做合并/转发，不会自己再发现一次租户目录。
 
@@ -327,6 +343,9 @@ node build-core.mjs
 > ——那些是直接改在产物上的，脚本还没有对应的补丁步骤。直接跑 `node build-core.mjs` 会把这些
 > 改动抹掉。要重建，先把这些差异补进脚本，再对比产物确认无回退。
 >
+> 其中也包括 `resolveTraeIdentity` 的 CLI 身份回退（桌面 `storage.json` 存在但没有
+> `telemetry.machineId` 时改用 CLI 标识），重建前同样要补进脚本。
+>
 > 脚本已经包含「删掉每请求调试输出」这一步（`4e`），所以重建至少不会把 issue #1 里那条
 > `chat request received {...}` 带回来。
 
@@ -338,7 +357,7 @@ node build-core.mjs
 cd pi-connect-trae
 npm test
 # 或者单独跑：
-node test-enterprise-models.cjs      # 目录解析 + 原生封套解密 + 1 MiB 分块扫描
+node test-enterprise-models.cjs      # 目录解析 + 原生封套解密 + 1 MiB 分块扫描 + CLI(ELF) 常量 + 身份回退
 node test-enterprise-providers.cjs   # 描述符/请求改写/快照去 key
 node test-enterprise-directory.cjs   # 快照播种、TTL、退避、换号、按模型分发、deferred 首帧
 node test-enterprise.cjs             # 企业网关探测（既有）

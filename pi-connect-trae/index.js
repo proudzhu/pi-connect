@@ -731,8 +731,8 @@ export default async function activate(pi) {
               const reason = enterprise.failure instanceof Error ? enterprise.failure.message : String(enterprise.failure);
               ctx?.ui?.notify?.(
                 `Trae 企业内置模型未加载：${reason}\n` +
-                  "需要本机安装 Trae CN 桌面客户端（3.4.x 起从 ai_agent.dll 取封套密钥）；" +
-                  "装在非默认目录时可用 TRAE_CN_APP_ROOT 指向安装目录，然后 /reload。",
+                  "需要本机安装 Trae CN 客户端：桌面版（3.4.x 起从 ai_agent.dll 取封套密钥，装在非默认目录时用 TRAE_CN_APP_ROOT 指向安装目录）" +
+                  "或 Trae CLI（traex，密钥常量从 CLI 二进制本身读取；自定义安装位置用 TRAE_CLI_BIN / TRAECLI_HOME），然后 /reload。",
                 "warning",
               );
             });

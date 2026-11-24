@@ -1712,7 +1712,18 @@ async function resolveTraeIdentity(candidates, edition, options = {}) {
 	try {
 		return await pickTraeStorageIdentity(candidates, options);
 	} catch (error) {
-		if (!(error instanceof Error) || !error.message.startsWith(STORAGE_MISSING_PREFIX)) throw error;
+		const message = error instanceof Error ? error.message : "";
+		const absent = message.startsWith(STORAGE_MISSING_PREFIX);
+		// A profile that exists but carries no machine id (a leftover Windows
+		// `storage.json` seen through WSL, a half-migrated install) cannot
+		// identify the machine either. Only the CLI can, and only when it is
+		// actually installed: without CLI state this stays a hard error.
+		const unusable = message.includes("has no stable machine identity");
+		if (!absent && !unusable) throw error;
+		if (unusable) {
+			const cliHome = join(options.home ?? homedir(), CLI_HOME_BY_EDITION[edition]);
+			if (!existsSync(cliHome)) throw error;
+		}
 		return readTraeCliIdentity(edition, options);
 	}
 }
