@@ -138,8 +138,11 @@ trae/<显示名>              # 显示名由租户控制台配置
 `pi --list-models` 里 `trae` 会同时列出两批（SOLO + N 个企业内置）：
 
 ```
-trae                      <企业内置显示名>              1.0M     32.8K    no        yes
+trae                      <企业内置显示名>              1.0M     32.8K    yes       yes
 ```
+
+- 思考档位列现在按上面的推断规则给出（能识别的模型族为 `yes`）；企业行默认只提供
+  `low` / `medium` / `high` 三档，`off` 不在选择器里（原因见下）。
 
 - **密钥只在本进程内存里。** 目录里的 `custom_config.ak` 是 Trae 原生凭据封套
   （`base64(nonce[12] || AES-256-GCM 密文 || tag[16])`），key/AAD 从本机 Trae CN 客户端的
@@ -170,7 +173,48 @@ trae                      <企业内置显示名>              1.0M     32.8K   
   读取失败（没装桌面版、DLL 布局变了、租户接口抖动）只跳过企业模型，`trae` 供应商不受影响；
   已注册的企业行在失败时保留上一份快照，不会中途消失。失败且列表里一条企业行都没有时，
   会话启动会弹一次 `ctx.ui.notify` 说明原因（默认日志静默，开 `PI_CONNECT_DEBUG=1` 才进 stderr）。
-- **思考档位保守声明**：租户目录没有可靠的思考档位信息，故 `reasoning: false`（与 OMP 适配层一致）。
+- **思考档位由「模型族 + 线路」推导**：租户目录确实不发布任何思考字段（实测 `batch_get_detail_param`
+  的自定义行只有 `custom_model_type`、`provider`、`multimodal`、`prompt_max_tokens`、`max_tokens`，
+  没有 `reasoning_effort_config`，也没有 feature 开关），所以能力只能从控制台确实发布的元数据里推断：
+  - 只认明确列出的**模型族 + 最低版本**：GPT-5+/o 系列、Gemini 3 / 2.5、Claude 4+ / 3.7、Qwen 3+、
+    Kimi K3+（K2 仅 `thinking` 变体）、DeepSeek R1 / V3.2+、GLM 4.5+、MiniMax M2+、Doubao Seed 1.6+，
+    或名字里明写 `thinking` / `reasoning` / `推理`；控制台的 `custom_model_type`（`gpt5`/`gpt6`/`claude4`…）
+    同样参与判定。识别不了的模型保持 `reasoning: false`，不盲探。
+  - **传输形态跟随线路**：只有 Anthropic 线路上的 Claude 4+ 拿到
+    `compat.forceAdaptiveThinking`（Pi 会发 `thinking: {type:"adaptive"}` + `output_config.effort`）；
+    该线路上的非 Claude 一律不广告，因为 `enabled`/`disabled` 两种形态对自适应模型都是 400，
+    租户在这条协议上代理的别家模型更不值得猜。
+  - **默认只给 low / medium / high，`off` 一律隐藏。** 实测（本机 CN 租户）：`gemini_pro3.1` 接受
+    low/medium/high，`minimal` / `xhigh` 回 `thinking_level ... is not supported`；`海外GPT5.5`
+    接受 low/medium/high/xhigh，但 `minimal` 回 400；DashScope 的 `qwen4-max` / `kimi-k3.1-pro` 全都接受；
+    `GPT-6`（responses 线路）接受 `reasoning.effort`；`Opus_Claude_5.5` 只接受
+    `thinking.type: "adaptive"`，`enabled` 与 `disabled` 都回
+    `"thinking.type.enabled" is not supported`。`xhigh` / `max` 不广告：网关之间不一致。
+  - `off` 隐藏是故意的：OpenAI 兼容线路没有「关掉思考」的表达（省略字段只是回到网关默认），
+    Anthropic 线路则直接拒绝 `thinking.type: "disabled"`。
+- **旧快照不必等 TTL**：升级前写下的快照里每一行都是 `reasoning: false` 且没有新字段，加载时会用同一套
+  推导按名称重算，不需要等 6 小时 TTL、也不需要重扫 DLL 才能看到档位。
+- **想覆盖单个模型**：Pi 的 `models.json` `modelOverrides` 对扩展模型同样生效，键是 `trae` 供应商下的
+  模型 id（企业内置行的 id 就是租户显示名）：
+
+  ```json
+  {
+    "providers": {
+      "trae": {
+        "modelOverrides": {
+          "阿里qwen4-max": {
+            "reasoning": true,
+            "thinkingLevelMap": { "off": null, "low": "low", "medium": "medium", "high": "high" },
+            "compat": { "supportsReasoningEffort": true }
+          },
+          "某个不该发思考参数的模型": { "reasoning": false }
+        }
+      }
+    }
+  }
+  ```
+
+  `modelOverrides` 的 `thinkingLevelMap` 与 `compat` 都与模型原值逐字段合并，所以只写要改的键即可。
 - **失败退避**：一次发现失败后 60 秒内不再重扫 DLL（否则每个请求都要读几百 MB），显式刷新不受限。
   但显式的模型刷新（`refreshModels`）不会强制重扫企业目录：它仍按快照 TTL 走，否则每次点刷新
   都要扫一遍客户端（约 6 秒）；SOLO 目录本身仍是立即刷新。
@@ -234,6 +278,12 @@ trae                      <企业内置显示名>              1.0M     32.8K   
      DeepSeek-V4-Flash/Pro-Official 为 low/high/xhigh，glm-5.2 为 high/xhigh，
      kimi-k2.6 上游未公布故保持无档位。此前 4 个 fallback 模型只有 dev 窗口、
      且因为不带 `reasoningEfforts` 被当成非推理模型（`--list-models` 的 thinking 列显示 `no`）。
+- **企业内置模型也广告思考档位**（推断规则见上节）：描述符带 `thinkingLevelMap`
+  （low/medium/high；`off`/`minimal`/`xhigh`/`max` 为 `null`）与按线路选择的 `compat`
+  （`openai-completions` → `supportsReasoningEffort`，自适应 Claude → `forceAdaptiveThinking`，
+  `openai-responses` 不需要）。此前一律 `reasoning: false`，`/thinking` 里根本没有企业模型的档位。
+  实测 `pi --list-models` 的 thinking 列现在都是 `yes`，`--thinking high` 的回复里网关会计出
+  reasoning token（gemini / GPT-6 / GPT5.5 / Opus 均已验证）。
 - 模型描述符广告 `maxTokens`：Pi 的 `--list-models` 不做 undefined 保护，而该字段只约束
   思考预算（请求上限走 `options.maxTokens`），因此不会截断回复。
 

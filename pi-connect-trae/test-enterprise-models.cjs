@@ -155,6 +155,80 @@ function fakeClient(options = {}) {
     assert.equal(model.wireId, "qwen4-max");
   });
 
+  await check("thinking is inferred from the model family and the wire route", async () => {
+    const positive = (name, provider, baseUrl, extra = {}) =>
+      row(name, provider, baseUrl, extra);
+    const rows = [
+      positive("gemini_pro3.1", "custom", "https://gw.example/v1/ai/g"),
+      positive("GPT-6", "custom_responses_compatible", "https://gw.example/v1/ai/r/responses"),
+      { ...positive("Opus_Claude_5.5", "custom_anthropic_compatible", "https://gw.example/M/v1/messages"), custom_model_type: "claude4" },
+      { ...positive("海外GPT5.5", "custom", "https://gw.example/v1/ai/p"), custom_model_type: "gpt5" },
+      positive("llama-3.3-70b", "custom", "https://gw.example/v1/ai/l"),
+      { ...positive("sonnet", "custom_anthropic_compatible", "https://gw.example/M2/v1/messages"), custom_model_type: "claude4" },
+      positive("claude-3-5-sonnet", "custom_anthropic_compatible", "https://gw.example/M3/v1/messages"),
+    ];
+    const byId = Object.fromEntries(
+      parseEnterpriseModels({ function_configs: [{ function: "solo_agent", config_info_list: rows }] }, profile)
+        .map((entry) => [entry.model.id, entry.model]),
+    );
+    assert.equal(byId["gemini_pro3.1"].reasoning, true);
+    assert.deepEqual(byId["gemini_pro3.1"].reasoningLevels, ["low", "medium", "high"]);
+    assert.equal(byId["gemini_pro3.1"].adaptiveThinking, undefined);
+    assert.equal(byId["GPT-6"].reasoning, true);
+    assert.deepEqual(byId["GPT-6"].reasoningLevels, ["low", "medium", "high"]);
+    assert.equal(byId["Opus_Claude_5.5"].reasoning, true);
+    assert.equal(byId["Opus_Claude_5.5"].adaptiveThinking, true);
+    // A tenant model named just `sonnet` has no family in its name; the
+    // console's own `custom_model_type` is what identifies it.
+    assert.equal(byId.sonnet.reasoning, true);
+    assert.equal(byId.sonnet.adaptiveThinking, true);
+    assert.equal(byId["海外GPT5.5"].reasoning, true);
+    // Not every enterprise model reasons: an unrecognised family stays as it was.
+    assert.equal(byId["llama-3.3-70b"].reasoning, false);
+    assert.equal(byId["llama-3.3-70b"].reasoningLevels, undefined);
+    assert.equal(byId["llama-3.3-70b"].adaptiveThinking, undefined);
+    // Claude 3.5 predates extended thinking; a level there would be a 400.
+    assert.equal(byId["claude-3-5-sonnet"].reasoning, false);
+  });
+
+  await check("the inference table covers the families and the version floors", async () => {
+    const { inferEnterpriseThinking } = await import(MODULE);
+    const infer = (api, ...names) => inferEnterpriseThinking({ api, names });
+    const openai = "openai-completions";
+    const anthropic = "anthropic-messages";
+    const reasoning = (profile) => profile !== undefined;
+
+    assert.equal(reasoning(infer(openai, "gpt-5.1")), true);
+    assert.equal(reasoning(infer(openai, "gpt-4o")), false, "GPT-4 does not take reasoning_effort");
+    assert.equal(reasoning(infer(openai, "o3-mini")), true);
+    assert.equal(reasoning(infer(openai, "opus-4")), false, "o-series must not match `opus`");
+    assert.equal(reasoning(infer(openai, "gemini-3.1-pro")), true);
+    assert.equal(reasoning(infer(openai, "gemini-2.5-flash")), true);
+    assert.equal(reasoning(infer(openai, "gemini-1.5-pro")), false);
+    assert.equal(reasoning(infer(openai, "qwen4-max")), true);
+    assert.equal(reasoning(infer(openai, "qwen2.5-coder")), false);
+    assert.equal(reasoning(infer(openai, "kimi-k3.1-pro")), true);
+    assert.equal(reasoning(infer(openai, "kimi-k2-thinking")), true);
+    assert.equal(reasoning(infer(openai, "deepseek-v4-pro")), true);
+    assert.equal(reasoning(infer(openai, "deepseek-r1")), true);
+    assert.equal(reasoning(infer(openai, "glm-5.2")), true);
+    assert.equal(reasoning(infer(openai, "chatglm4")), false);
+    assert.equal(reasoning(infer(openai, "doubao-seed-1.6")), true);
+    assert.equal(reasoning(infer(openai, "my-thinking-model")), true);
+    assert.equal(reasoning(infer(openai, "llama-3.3-70b")), false);
+
+    // The Anthropic route only trusts the Claude family, and only 4+ is adaptive.
+    assert.equal(infer(anthropic, "Opus_Claude_5.5").adaptive, true);
+    assert.equal(infer(anthropic, "claude-sonnet-4-5").adaptive, true);
+    assert.equal(infer(anthropic, "claude-3-7-sonnet").adaptive, false, "3.7 takes the budget form");
+    assert.equal(reasoning(infer(anthropic, "claude-3-5-sonnet")), false);
+    assert.equal(reasoning(infer(anthropic, "gpt-6")), false, "a non-Claude on the Anthropic route is not guessed");
+    assert.equal(reasoning(infer(anthropic, "glm-5")), false);
+    // No hint at all means no claim.
+    assert.equal(inferEnterpriseThinking({}), undefined);
+    assert.equal(inferEnterpriseThinking({ api: openai }), undefined);
+  });
+
   await check("output caps default to 32K, not the context window", async () => {
     const models = parseEnterpriseModels(payload, profile);
     for (const entry of models) {

@@ -66,6 +66,56 @@ const entry = (overrides = {}) => ({
     assert.equal(merged.maxTokens, 32768);
   });
 
+  await check("a reasoning row advertises the levels its gateway accepts", async () => {
+    const reasoningEntry = entry({
+      api: "openai-completions",
+      baseUrl: "https://dashscope.example/compatible-mode/v1",
+      model: { ...entry().model, reasoning: true, reasoningLevels: ["low", "medium", "high"] },
+    });
+    for (const api of ["openai-completions", "openai-responses"]) {
+      const merged = toMergedPiEnterpriseModel({ ...reasoningEntry, api }, "trae", "租户qwen4-max");
+      assert.equal(merged.reasoning, true);
+      assert.deepEqual(merged.thinkingLevelMap, {
+        off: null,
+        minimal: null,
+        low: "low",
+        medium: "medium",
+        high: "high",
+        xhigh: null,
+        max: null,
+      });
+      // `openai-completions` needs the explicit flag (a tenant base URL must not
+      // depend on Pi's URL heuristics); `openai-responses` sends `reasoning` on
+      // its own, so it must not carry a compat block at all.
+      assert.deepEqual(merged.compat, api === "openai-completions" ? { supportsReasoningEffort: true } : undefined);
+    }
+  });
+
+  await check("an adaptive Anthropic row asks Pi for adaptive thinking", async () => {
+    const opus = entry({
+      api: "anthropic-messages",
+      baseUrl: "https://gw.example/M",
+      model: { ...entry().model, reasoning: true, reasoningLevels: ["low", "medium", "high"], adaptiveThinking: true },
+    });
+    const merged = toMergedPiEnterpriseModel(opus, "trae", "Opus_Claude_5.5");
+    assert.deepEqual(merged.compat, { forceAdaptiveThinking: true });
+    // Classic budget-form thinking (Claude 3.7) needs no compat override.
+    const budget = toMergedPiEnterpriseModel(
+      { ...opus, model: { ...opus.model, adaptiveThinking: undefined } },
+      "trae",
+      "claude-3-7-sonnet",
+    );
+    assert.equal(budget.reasoning, true);
+    assert.equal(budget.compat, undefined);
+  });
+
+  await check("a non-reasoning row stays exactly as before", async () => {
+    const merged = toMergedPiEnterpriseModel(entry(), "trae", "model-b");
+    assert.equal(merged.reasoning, false);
+    assert.equal(merged.thinkingLevelMap, undefined);
+    assert.equal(merged.compat, undefined);
+  });
+
   await check("the request keeps the wire id, the row's api and the row's base URL", async () => {
     const model = toMergedPiEnterpriseModel(entry(), "trae", "租户qwen4-max");
     // The host resolved the merged row against the region provider (loopback
@@ -119,6 +169,66 @@ const entry = (overrides = {}) => ({
       headers: { authorization: "Bearer shim", "X-Api-Key": "shim" },
     });
     assert.deepEqual(anthropic.headers, { Authorization: "Bearer tenant-key" });
+  });
+
+  await check("the snapshot keeps the reasoning profile without the key", async () => {
+    const reasoningEntry = entry({
+      api: "anthropic-messages",
+      model: {
+        ...entry().model,
+        reasoning: true,
+        reasoningLevels: ["low", "high"],
+        adaptiveThinking: true,
+      },
+    });
+    const cached = toCachedEnterpriseEntry(reasoningEntry);
+    assert.equal(JSON.stringify(cached).includes("provider-key-12345"), false);
+    assert.equal(cached.model.reasoning, true);
+    assert.deepEqual(cached.model.reasoningLevels, ["low", "high"]);
+    assert.equal(cached.model.adaptiveThinking, true);
+    const { apiKey: _dropped, ...withoutKey } = reasoningEntry;
+    assert.deepEqual(fromCachedEnterpriseEntry(cached), withoutKey);
+  });
+
+  await check("a snapshot from before the inference still gains the levels", async () => {
+    // Snapshots written by an older plugin carry `reasoning: false` for every
+    // row and none of the newer fields; re-deriving from the name must not have
+    // to wait out the six-hour TTL (or a DLL rescan).
+    const restored = fromCachedEnterpriseEntry({
+      wireId: "gemini_pro3.1",
+      api: "openai-completions",
+      baseUrl: "https://gw.example/v1/ai/g",
+      model: {
+        id: "gemini_pro3.1",
+        name: "gemini_pro3.1",
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128000,
+        maxTokens: 32768,
+      },
+    });
+    assert.equal(restored.model.reasoning, true);
+    assert.deepEqual(restored.model.reasoningLevels, ["low", "medium", "high"]);
+    assert.equal(toMergedPiEnterpriseModel(restored, "trae").reasoning, true);
+
+    // And an unrecognised row keeps the conservative answer.
+    const plain = fromCachedEnterpriseEntry({
+      wireId: "llama-3.3-70b",
+      api: "openai-completions",
+      baseUrl: "https://gw.example/v1/ai/l",
+      model: {
+        id: "llama-3.3-70b",
+        name: "llama-3.3-70b",
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128000,
+        maxTokens: 32768,
+      },
+    });
+    assert.equal(plain.model.reasoning, false);
+    assert.equal(plain.model.reasoningLevels, undefined);
   });
 
   await check("the snapshot keeps the listing and drops the key", async () => {

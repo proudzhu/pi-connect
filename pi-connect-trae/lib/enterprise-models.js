@@ -270,6 +270,124 @@ function routeFor(provider, baseUrl) {
   };
 }
 
+/**
+ * Thinking levels an enterprise row may expose.
+ *
+ * The tenant gateways do not share one vocabulary, so this is the verified
+ * intersection rather than what any single vendor supports. Measured against a
+ * live CN tenant (2026-12-03), sending `reasoning_effort` on the
+ * OpenAI-compatible routes:
+ *
+ *   - `gemini_pro3.1` (Vertex behind the tenant gateway) accepts
+ *     low/medium/high and answers `thinking_level MINIMAL is not supported`
+ *     for `minimal`, `Thinking level XHIGH is not supported` for `xhigh`;
+ *   - `海外GPT5.5` accepts low/medium/high/xhigh and rejects `minimal`
+ *     (`Supported values are: 'none', 'low', 'medium', 'high', and 'xhigh'`);
+ *   - `qwen4-max` / `kimi-k3.1-pro` (DashScope compatible mode) accept every
+ *     value.
+ *
+ * `off` is never advertised. The OpenAI-compatible routes have no "do not
+ * think" expression — omitting the field only falls back to the gateway's own
+ * default — and the Anthropic route rejects `thinking.type: "disabled"`
+ * outright (`"thinking.type.disabled" is not supported for this model`).
+ */
+export const ENTERPRISE_REASONING_LEVELS = Object.freeze(["low", "medium", "high"]);
+
+/** Family probes. Every one captures major (`1`) and optional minor (`2`). */
+const CLAUDE_FAMILY = /claude[-_. ]?(?:opus|sonnet|haiku)?[-_. ]?(\d+)(?:[.-](\d+))?/;
+const GEMINI_FAMILY = /gemini[-_. ]?(?:pro|flash|ultra|nano)?[-_. ]?(\d+)(?:[.-](\d+))?/;
+const GPT_FAMILY = /(?:^|[^a-z])(?:gpt|chatgpt)[-_. ]?(\d+)(?:[.-](\d+))?/;
+const QWEN_FAMILY = /qwen[-_. ]?v?(\d+)(?:[.-](\d+))?/;
+const KIMI_FAMILY = /kimi[-_. ]?k?(\d+)(?:[.-](\d+))?/;
+const DEEPSEEK_VERSIONED = /deepseek[-_. ]?v(\d+)(?:[.-](\d+))?/;
+const DEEPSEEK_REASONER = /deepseek[-_. ]?r\d+/;
+const GLM_FAMILY = /glm[-_. ]?(\d+)(?:[.-](\d+))?/;
+const MINIMAX_FAMILY = /minimax[-_. ]?m(\d+)/;
+const DOUBAO_SEED = /doubao[-_. ]?seed[-_. ]?(\d+)(?:[.-](\d+))?/;
+/** OpenAI's o-series: `o1`, `o3-mini`, `o4`… but not `opus`. */
+const O_SERIES = /(?:^|[^a-z])o[1-9](?:$|[^a-z0-9])/;
+/** A console owner who spells it out is always right. */
+const EXPLICIT_REASONING = /(thinking|reasoning|推理)/;
+
+/** `[major, minor]` of the first match of `pattern` in `text`, or `undefined`. */
+function versionMatch(text, pattern) {
+  const match = pattern.exec(text);
+  if (match === null) return undefined;
+  const major = Number(match[1]);
+  if (!Number.isFinite(major)) return undefined;
+  const minor = match[2] === undefined ? 0 : Number(match[2]);
+  return [major, Number.isFinite(minor) ? minor : 0];
+}
+
+/** Whether a parsed version is at or above a floor. */
+function atLeast(version, major, minor = 0) {
+  if (version === undefined) return false;
+  if (version[0] !== major) return version[0] > major;
+  return version[1] >= minor;
+}
+
+/**
+ * Whether one tenant row advertises thinking, and in which dialect.
+ *
+ * The tenant catalog publishes no reasoning metadata at all: a live
+ * `batch_get_detail_param` custom row carries `custom_model_type`, `provider`,
+ * `display_config.multimodal`, `prompt_max_tokens` and `max_tokens`, and that
+ * is the whole surface — no `reasoning_effort_config`, no feature flags. So the
+ * capability has to be inferred from what the console does publish, and two
+ * rules keep that inference from sending a parameter the gateway rejects:
+ *
+ *   1. Only enumerated families with a known floor version qualify (GPT-5+,
+ *      Gemini 3 / 2.5, Claude 4+ / 3.7, Qwen 3+, Kimi K3+, DeepSeek R1 / V3.2+,
+ *      GLM 4.5+, MiniMax M2+, Doubao Seed 1.6+, the o-series), plus any name
+ *      that spells out `thinking`/`reasoning`. A model that is not recognised
+ *      keeps the previous conservative behaviour instead of being probed
+ *      blind.
+ *   2. The dialect follows the wire route. Only Claude 4+ on the Anthropic
+ *      route gets `adaptive` (the `thinking.type: "enabled"` form is rejected
+ *      by those models), and a non-Claude row on that route gets nothing:
+ *      Anthropic's `enabled`/`disabled` forms are exactly what the adaptive
+ *      models refuse, and whatever a tenant proxies over that protocol is not
+ *      worth guessing.
+ *
+ * @param {{api?: string, type?: string, names?: string[]}} hints `api` is the
+ *   row's wire API, `type` the tenant's `custom_model_type`, `names` every
+ *   string the console uses to name the model.
+ * @returns {{levels: string[], adaptive: boolean}|undefined}
+ */
+export function inferEnterpriseThinking(hints = {}) {
+  const names = Array.isArray(hints.names) ? hints.names : [];
+  const text = [hints.type, ...names]
+    .filter((value) => typeof value === "string" && value.trim() !== "")
+    .map((value) => value.toLowerCase())
+    .join(" ");
+  if (text === "") return undefined;
+  const levels = [...ENTERPRISE_REASONING_LEVELS];
+  const claude = versionMatch(text, CLAUDE_FAMILY);
+
+  if (hints.api === "anthropic-messages") {
+    if (atLeast(claude, 4)) return { levels, adaptive: true };
+    // 3.7 is the first Claude with extended thinking, and it takes the classic
+    // budget form rather than the adaptive one.
+    if (atLeast(claude, 3, 7)) return { levels, adaptive: false };
+    return undefined;
+  }
+
+  if (atLeast(claude, 3, 7)) return { levels, adaptive: false };
+  if (atLeast(versionMatch(text, GPT_FAMILY), 5)) return { levels, adaptive: false };
+  if (O_SERIES.test(text)) return { levels, adaptive: false };
+  const gemini = versionMatch(text, GEMINI_FAMILY);
+  if (atLeast(gemini, 2, 5)) return { levels, adaptive: false };
+  if (atLeast(versionMatch(text, QWEN_FAMILY), 3)) return { levels, adaptive: false };
+  if (atLeast(versionMatch(text, KIMI_FAMILY), 3)) return { levels, adaptive: false };
+  if (DEEPSEEK_REASONER.test(text)) return { levels, adaptive: false };
+  if (atLeast(versionMatch(text, DEEPSEEK_VERSIONED), 3, 2)) return { levels, adaptive: false };
+  if (atLeast(versionMatch(text, GLM_FAMILY), 4, 5)) return { levels, adaptive: false };
+  if (atLeast(versionMatch(text, MINIMAX_FAMILY), 2)) return { levels, adaptive: false };
+  if (atLeast(versionMatch(text, DOUBAO_SEED), 1, 6)) return { levels, adaptive: false };
+  if (EXPLICIT_REASONING.test(text)) return { levels, adaptive: false };
+  return undefined;
+}
+
 /** Context window: the tenant detail publishes either a scalar or `{dev,max}`. */
 function contextWindowOf(detail, row) {
   const prompt = Number(detail.prompt_max_tokens);
@@ -338,6 +456,14 @@ export function parseEnterpriseModels(payload, profile) {
         const maxTokens = Number.isFinite(declaredMax) && declaredMax > 0
           ? Math.floor(declaredMax)
           : Math.max(1, Math.min(contextWindow, 32768));
+        // The tenant console publishes no reasoning metadata, so the thinking
+        // profile is inferred from the model family plus the wire route. An
+        // unrecognised model stays a non-reasoning row, exactly as before.
+        const thinking = inferEnterpriseThinking({
+          api: route.api,
+          type: typeof row.custom_model_type === "string" ? row.custom_model_type : undefined,
+          names: [modelName, displayName, typeof row.config_name === "string" ? row.config_name : ""],
+        });
         byRoute.set(routeKey, {
           wireId: modelName,
           api: route.api,
@@ -349,7 +475,13 @@ export function parseEnterpriseModels(payload, profile) {
             // separately so the transport still sends `qwen4-max`.
             id: displayName === modelName ? modelName : displayName,
             name: displayName,
-            reasoning: false,
+            reasoning: thinking !== undefined,
+            ...(thinking === undefined
+              ? {}
+              : {
+                  reasoningLevels: [...thinking.levels],
+                  ...(thinking.adaptive ? { adaptiveThinking: true } : {}),
+                }),
             input: display?.multimodal === true ? ["text", "image"] : ["text"],
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
             contextWindow,

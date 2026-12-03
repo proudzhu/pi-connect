@@ -35,11 +35,54 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { discoverEnterpriseModels } from "./enterprise-models.js";
+import { discoverEnterpriseModels, inferEnterpriseThinking } from "./enterprise-models.js";
 import { regionOfCredential } from "./trae-core.js";
 
 /** Default cost block: tenant models are billed by the enterprise console. */
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+/** Thinking levels spelled out by Pi's model schema, in level order. */
+const PI_THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** Levels a row falls back to when its stored profile is unusable. */
+const DEFAULT_REASONING_LEVELS = ["low", "medium", "high"];
+
+/**
+ * Pi's `thinkingLevelMap` for one enterprise row.
+ *
+ * `off` is always hidden: the OpenAI-compatible gateways it rides on have no
+ * "do not think" expression (omitting the field only restores their own
+ * default), and the Anthropic route answers
+ * `"thinking.type.disabled" is not supported for this model` outright.
+ * `xhigh`/`max` stay hidden because Pi only offers them when a map gives them a
+ * string, and the tenant gateways disagree on whether they exist at all.
+ */
+function thinkingLevelMapFor(model) {
+  const requested = Array.isArray(model.reasoningLevels) ? model.reasoningLevels : [];
+  const levels = requested.length > 0 ? requested.filter((level) => PI_THINKING_LEVELS.includes(level)) : DEFAULT_REASONING_LEVELS;
+  const map = { off: null, minimal: null, low: null, medium: null, high: null, xhigh: null, max: null };
+  for (const level of levels) map[level] = level;
+  return map;
+}
+
+/**
+ * The `compat` block one reasoning row needs so the level is actually sent.
+ *
+ *  - `openai-completions`: `reasoning_effort`. Pi already auto-detects this for
+ *    a custom URL, but the enterprise base URL is supplied by the tenant and
+ *    must not depend on that heuristic.
+ *  - `anthropic-messages`: `forceAdaptiveThinking` makes Pi send
+ *    `thinking: {type: "adaptive"}` plus `output_config.effort`, which is the
+ *    only form the tenant's Claude 4/5 gateway accepts (`thinking.type`
+ *    `enabled` and `disabled` are both rejected there).
+ *  - `openai-responses`: nothing — Pi sends `reasoning.effort` whenever the
+ *    model is reasoning and a level is set.
+ */
+function reasoningCompatFor(entry, model) {
+  if (entry.api === "openai-completions") return { supportsReasoningEffort: true };
+  if (entry.api === "anthropic-messages" && model.adaptiveThinking === true) return { forceAdaptiveThinking: true };
+  return undefined;
+}
 
 /**
  * How long a tenant's enterprise catalogue is served before a re-read.
@@ -73,6 +116,8 @@ const SNAPSHOT_VERSION = 1;
  */
 export function toMergedPiEnterpriseModel(entry, providerId, id) {
   const model = entry.model;
+  const reasoning = model.reasoning === true;
+  const compat = reasoning ? reasoningCompatFor(entry, model) : undefined;
   return {
     id: id ?? entry.wireId,
     name: model.name ?? entry.wireId,
@@ -81,7 +126,9 @@ export function toMergedPiEnterpriseModel(entry, providerId, id) {
     baseUrl: entry.baseUrl,
     input: Array.isArray(model.input) && model.input.length > 0 ? model.input : ["text"],
     cost: model.cost ?? { ...ZERO_COST },
-    reasoning: model.reasoning === true,
+    reasoning,
+    ...(reasoning ? { thinkingLevelMap: thinkingLevelMapFor(model) } : {}),
+    ...(compat === undefined ? {} : { compat }),
     contextWindow: model.contextWindow,
     maxTokens: model.maxTokens,
   };
@@ -129,19 +176,58 @@ export function enterpriseRequestOptions(entry, apiKey, options) {
 
 /** Catalog-only copy of one entry for the on-disk snapshot (no plaintext key). */
 export function toCachedEnterpriseEntry(entry) {
+  const model = entry.model;
+  const reasoning = model.reasoning === true;
   return {
     wireId: entry.wireId,
     api: entry.api,
     baseUrl: entry.baseUrl,
     model: {
-      id: entry.model.id,
-      name: entry.model.name,
-      reasoning: entry.model.reasoning === true,
-      input: Array.isArray(entry.model.input) ? [...entry.model.input] : ["text"],
-      cost: entry.model.cost ?? { ...ZERO_COST },
-      contextWindow: entry.model.contextWindow,
-      maxTokens: entry.model.maxTokens,
+      id: model.id,
+      name: model.name,
+      reasoning,
+      ...(reasoning
+        ? {
+            ...(Array.isArray(model.reasoningLevels) ? { reasoningLevels: [...model.reasoningLevels] } : {}),
+            ...(model.adaptiveThinking === true ? { adaptiveThinking: true } : {}),
+          }
+        : {}),
+      input: Array.isArray(model.input) ? [...model.input] : ["text"],
+      cost: model.cost ?? { ...ZERO_COST },
+      contextWindow: model.contextWindow,
+      maxTokens: model.maxTokens,
     },
+  };
+}
+
+/**
+ * The stored thinking profile of one snapshot row.
+ *
+ * Snapshots written before thinking was inferred carry `reasoning: false` for
+ * every row and none of the newer fields. Those are re-derived from the
+ * metadata the row does carry (wire api + names) instead of waiting out the
+ * six-hour TTL — or, worse, a DLL rescan that may not be possible at all after
+ * a Trae client update. The inference is the only producer of this field, so
+ * re-deriving it can never disagree with a live discovery for the same name.
+ */
+function cachedThinkingProfile(cached, api, names) {
+  const model = cached.model;
+  if (model.reasoning === true) {
+    const stored = Array.isArray(model.reasoningLevels)
+      ? model.reasoningLevels.filter((level) => PI_THINKING_LEVELS.includes(level))
+      : [];
+    return {
+      reasoning: true,
+      reasoningLevels: stored.length > 0 ? stored : [...DEFAULT_REASONING_LEVELS],
+      ...(model.adaptiveThinking === true ? { adaptiveThinking: true } : {}),
+    };
+  }
+  const inferred = inferEnterpriseThinking({ api, names });
+  if (inferred === undefined) return { reasoning: false };
+  return {
+    reasoning: true,
+    reasoningLevels: [...inferred.levels],
+    ...(inferred.adaptive ? { adaptiveThinking: true } : {}),
   };
 }
 
@@ -165,14 +251,16 @@ export function fromCachedEnterpriseEntry(cached) {
   const input = Array.isArray(model.input)
     ? model.input.filter((value) => value === "text" || value === "image")
     : [];
+  const id = typeof model.id === "string" && model.id !== "" ? model.id : wireId;
+  const name = typeof model.name === "string" && model.name !== "" ? model.name : wireId;
   return {
     wireId,
     api,
     baseUrl,
     model: {
-      id: typeof model.id === "string" && model.id !== "" ? model.id : wireId,
-      name: typeof model.name === "string" && model.name !== "" ? model.name : wireId,
-      reasoning: model.reasoning === true,
+      id,
+      name,
+      ...cachedThinkingProfile(cached, api, [name, id, wireId]),
       input: input.length > 0 ? input : ["text"],
       cost: model.cost !== null && typeof model.cost === "object" ? model.cost : { ...ZERO_COST },
       contextWindow: Math.floor(contextWindow),

@@ -141,6 +141,36 @@ const until = async (predicate) => {
     assert.equal(directory.model("nope"), undefined);
   });
 
+  await check("a seeded reasoning row lists with its thinking levels", async () => {
+    const directory = directoryOf();
+    const reasoningEntry = cached({
+      wireId: "Opus_Claude_5.5",
+      api: "anthropic-messages",
+      baseUrl: "https://gw.example/M",
+      model: {
+        ...entry().model,
+        id: "Opus_Claude_5.5",
+        name: "Opus_Claude_5.5",
+        reasoning: true,
+        reasoningLevels: ["low", "medium", "high"],
+        adaptiveThinking: true,
+      },
+    });
+    assert.equal(directory.seed({ account: "u1", savedAt: Date.now(), models: [reasoningEntry] }, "u1"), true);
+    const descriptor = directory.model("Opus_Claude_5.5");
+    assert.equal(descriptor.reasoning, true);
+    assert.deepEqual(descriptor.thinkingLevelMap, {
+      off: null,
+      minimal: null,
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: null,
+      max: null,
+    });
+    assert.deepEqual(descriptor.compat, { forceAdaptiveThinking: true });
+  });
+
   await check("a snapshot from another account is refused", async () => {
     const directory = directoryOf();
     assert.equal(directory.seed({ account: "u2", savedAt: Date.now(), models: [cached()] }, "u1"), false);

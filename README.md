@@ -167,6 +167,12 @@ omp -p "Reply with exactly: ok" --model trae/DeepSeek-V4.1-Flash
 先按注册表 `InstallLocation` 找，找不到才回默认路径；也可用 `TRAE_CN_APP_ROOT` 指定），在内存中
 解开 `custom_config.ak`，明文 key 不落盘。`traecli models` 可用来核对账户当前可用的模型名。
 
+企业行的**思考档位**由 Pi 侧按「模型族 + 线路」推导（租户目录本身不发布任何思考字段）：默认只广告
+`low` / `medium` / `high`，`off` 不可选；OpenAI 兼容线路发 `reasoning_effort`（responses 线路发
+`reasoning.effort`），Anthropic 线路的 Claude 4+ 走 `compat.forceAdaptiveThinking`
+（`thinking.type: "adaptive"` + `output_config.effort`）。识别不了的模型保持非推理，
+`models.json` 的 `modelOverrides` 可按模型覆盖。细节见 `pi-connect-trae/README.md`。
+
 注意：
 
 - OMP 的 provider 配置没有「按请求注入 baseUrl/token」的钩子，所以适配层只能在注册前解析区域。
