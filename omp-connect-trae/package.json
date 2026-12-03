@@ -1,6 +1,6 @@
 {
   "name": "omp-connect-trae",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "description": "OMP (oh-my-pi) adapter for pi-connect-trae: registers the locally signed-in Trae (CN / Global) accounts as OMP model providers.",
   "type": "module",

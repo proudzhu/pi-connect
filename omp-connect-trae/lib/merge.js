@@ -37,6 +37,27 @@ export function toOmpModel(m, extra = {}) {
 }
 
 /**
+ * The descriptor OMP hands to the Pi dispatcher for one enterprise row.
+ *
+ * OMP's bundled Anthropic client sends the classic
+ * `thinking: {type: "enabled", budget_tokens}` form and ignores
+ * `compat.forceAdaptiveThinking`, which the tenant's Claude 4/5 gateway rejects
+ * (`"thinking.type.enabled" is not supported for this model` — it wants
+ * `thinking.type: "adaptive"` plus `output_config.effort`). Handing such a row
+ * over as a non-reasoning model keeps it usable: OMP loses the level selector
+ * for that one route instead of failing every turn. Pi itself passes the
+ * descriptor through untouched and does send the adaptive form.
+ *
+ * The `compat` object must stay present even for a disabled row — OMP's compat
+ * layer dereferences fields of its own from it (`honorsClaudeCodeBetaKillSwitch`,
+ * `streamMarkupHealingPattern`) and throws when `model.compat` is missing.
+ */
+function delegatedRow(row) {
+  if (row.api !== "anthropic-messages" || row.reasoning !== true) return row;
+  return { ...row, reasoning: false, thinkingLevelMap: undefined, compat: { ...(row.compat ?? {}) } };
+}
+
+/**
  * Add the enterprise rows to the CN `trae` provider and dispatch each request
  * to the right transport:
  *
@@ -76,7 +97,7 @@ export function mergeEnterprise(registration, directory) {
     // also where a cold start's first request waits for the key to be unsealed
     // (the Pi dispatcher returns a deferred stream, which is synchronous).
     const row = directory.model(model.id);
-    if (row !== undefined) return provider.streamSimple(row, context, options);
+    if (row !== undefined) return provider.streamSimple(delegatedRow(row), context, options);
     return provider.streamSimple(
       {
         ...base,

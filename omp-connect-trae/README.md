@@ -54,7 +54,19 @@ omp -p "Reply with exactly: ok" --model trae/<企业内置显示名>
 `traecli models` 一致。SOLO 模型消耗个人额度，企业内置模型走企业额度；个人额度用尽时
 SOLO 行会回 `4222`，企业内置行不受影响。
 
-`reasoning: false` 是保守声明：企业目录没有可靠暴露思考档位，OMP 不会对未知模型做探测请求。
+思考档位同样来自共享目录：企业行是否支持思考由 Pi 适配层按「模型族 + 线路」推导（见
+`pi-connect-trae/README.md` 的「企业内置模型」一节），本适配层只把 `reasoning` 原样交给 OMP。
+
+- `openai-completions` / `openai-responses` 行原样转发：真正发出的 `reasoning_effort` /
+  `reasoning.effort` 仍由 Pi 分发器按模型描述符决定。
+- **Anthropic 线路（如 `Opus_Claude_5.5`）降级为非推理行**：OMP 自带的 Anthropic 客户端只会发
+  `thinking: {type: "enabled", budget_tokens}`，而租户网关只接受
+  `thinking.type: "adaptive"` + `output_config.effort`，发前者每轮都回 400。降级后该行照常可用，
+  只是 OMP 里没有思考档位（Pi 那边不受影响，仍走 adaptive）。同时必须保留一个 `compat` 对象：
+  OMP 的兼容层会读自己的字段（`honorsClaudeCodeBetaKillSwitch` 等），`compat` 缺失会直接抛异常。
+- 已知问题（与本适配层无关）：`openai-responses` 线路的企业行在 OMP 里会在其兼容层报
+  `e.identity.class` 之类的内部错误（改思考档位前后都一样）；同一行在 Pi 里正常。
+
 解封套失败（客户端升级换了 DLL 布局、或不是桌面版安装）时只跳过企业模型并打印警告，
 `trae` 的 SOLO 模型不受影响。
 

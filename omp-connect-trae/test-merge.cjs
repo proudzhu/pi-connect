@@ -131,6 +131,41 @@ const soloModel = (id) => ({
     assert.equal(call.model.headers, undefined, "the host credential must never travel with the row");
   });
 
+  await check("an adaptive Anthropic row is handed over as non-reasoning for OMP", async () => {
+    const adaptive = {
+      ...descriptor("opus", "anthropic-messages", "https://gw.example/M"),
+      reasoning: true,
+      thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high" },
+      compat: { forceAdaptiveThinking: true },
+    };
+    const reasoning = {
+      ...descriptor("gemini", "openai-completions", "https://gw.example/v1/ai/g"),
+      reasoning: true,
+      thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high" },
+      compat: { supportsReasoningEffort: true },
+    };
+    const directory = directoryOf([adaptive, reasoning]);
+    const registration = registrationOf(directory, [soloModel("DeepSeek-V4")]);
+    const config = mergeEnterprise(registration, directory);
+
+    config.streamSimple({ ...soloModel("opus") }, { messages: [] }, {});
+    config.streamSimple({ ...soloModel("gemini") }, { messages: [] }, {});
+    const [opus, gemini] = registration.provider.calls;
+
+    // OMP's Anthropic client would send `thinking.type: "enabled"`, which the
+    // tenant gateway rejects, so the row travels as a non-reasoning model.
+    assert.equal(opus.model.reasoning, false);
+    assert.equal(opus.model.thinkingLevelMap, undefined);
+    assert.equal(opus.model.api, "anthropic-messages");
+    // OMP still needs a compat object to read its own fields from.
+    assert.deepEqual(opus.model.compat, { forceAdaptiveThinking: true });
+
+    // OpenAI-compatible rows keep their profile: OMP sends reasoning_effort.
+    assert.equal(gemini.model.reasoning, true);
+    assert.deepEqual(gemini.model.thinkingLevelMap, reasoning.thinkingLevelMap);
+    assert.deepEqual(gemini.model.compat, { supportsReasoningEffort: true });
+  });
+
   await check("a SOLO row goes to the shim with the region credential", async () => {
     const directory = directoryOf([descriptor("model-b")]);
     const registration = registrationOf(directory, [soloModel("DeepSeek-V4")]);
