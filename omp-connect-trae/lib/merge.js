@@ -51,10 +51,15 @@ export function toOmpModel(m, extra = {}) {
  * The `compat` object must stay present even for a disabled row — OMP's compat
  * layer dereferences fields of its own from it (`honorsClaudeCodeBetaKillSwitch`,
  * `streamMarkupHealingPattern`) and throws when `model.compat` is missing.
+ *
+ * `identity` is OMP's own resolution for the selected row, and its stream
+ * wrapper dereferences `identity.class` unconditionally; Pi's descriptor has no
+ * such field, so it is attached here rather than inherited from `row`.
  */
-function delegatedRow(row) {
-  if (row.api !== "anthropic-messages" || row.reasoning !== true) return row;
-  return { ...row, reasoning: false, thinkingLevelMap: undefined, compat: { ...(row.compat ?? {}) } };
+function delegatedRow(row, identity) {
+  const base = { ...row, identity: identity ?? { class: "unknown" } };
+  if (row.api !== "anthropic-messages" || row.reasoning !== true) return base;
+  return { ...base, reasoning: false, thinkingLevelMap: undefined, compat: { ...(row.compat ?? {}) } };
 }
 
 /**
@@ -92,12 +97,16 @@ export function mergeEnterprise(registration, directory) {
     delete headers.Authorization;
     delete headers.authorization;
     delete headers["x-api-key"];
-    const base = { ...model, headers };
+    // OMP's own stream wrapper dereferences `model.identity.class` (loop
+    // guard, glyph tokenization, prompt cache) and a Pi descriptor has no such
+    // field, so the row must carry the identity the host resolved for it.
+    const identity = model.identity ?? { class: "unknown" };
+    const base = { ...model, headers, identity };
     // A row the directory still knows: let the Pi provider route it. This is
     // also where a cold start's first request waits for the key to be unsealed
     // (the Pi dispatcher returns a deferred stream, which is synchronous).
     const row = directory.model(model.id);
-    if (row !== undefined) return provider.streamSimple(delegatedRow(row), context, options);
+    if (row !== undefined) return provider.streamSimple(delegatedRow(row, identity), context, options);
     return provider.streamSimple(
       {
         ...base,

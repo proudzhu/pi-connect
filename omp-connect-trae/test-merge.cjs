@@ -196,6 +196,31 @@ const soloModel = (id) => ({
     assert.equal(call.model.baseUrl, registration.auth.baseUrl);
   });
 
+  await check("both row kinds carry the identity OMP's stream wrapper dereferences", async () => {
+    // OMP 19.4 reads `model.identity.class` unconditionally in its stream
+    // wrapper (loop guard / glyph tokenization). A Pi descriptor has no such
+    // field, so delegating one verbatim aborted every turn with
+    // "undefined is not an object (evaluating 't.identity.class')".
+    const directory = directoryOf([descriptor("model-d")]);
+    const registration = registrationOf(directory, [soloModel("DeepSeek-V4")]);
+    const config = mergeEnterprise(registration, directory);
+    config.streamSimple(
+      { ...soloModel("model-d"), identity: { class: "qwen", family: "qwen4" } },
+      {},
+      {},
+    );
+    config.streamSimple({ ...soloModel("DeepSeek-V4"), identity: { class: "deepseek" } }, {}, {});
+    const [enterprise, solo] = registration.provider.calls;
+    assert.deepEqual(enterprise.model.identity, { class: "qwen", family: "qwen4" });
+    assert.deepEqual(solo.model.identity, { class: "deepseek" });
+
+    // A host row without an identity still gets a usable one.
+    config.streamSimple({ ...soloModel("model-d") }, {}, {});
+    config.streamSimple({ ...soloModel("DeepSeek-V4") }, {}, {});
+    assert.deepEqual(registration.provider.calls[2].model.identity, { class: "unknown" });
+    assert.deepEqual(registration.provider.calls[3].model.identity, { class: "unknown" });
+  });
+
   await check("a provider without enterprise rows is registered unchanged", async () => {
     const directory = directoryOf([]);
     const registration = registrationOf(directory, [soloModel("DeepSeek-V4")]);

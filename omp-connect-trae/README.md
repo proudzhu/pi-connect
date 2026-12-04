@@ -64,8 +64,11 @@ SOLO 行会回 `4222`，企业内置行不受影响。
   `thinking.type: "adaptive"` + `output_config.effort`，发前者每轮都回 400。降级后该行照常可用，
   只是 OMP 里没有思考档位（Pi 那边不受影响，仍走 adaptive）。同时必须保留一个 `compat` 对象：
   OMP 的兼容层会读自己的字段（`honorsClaudeCodeBetaKillSwitch` 等），`compat` 缺失会直接抛异常。
-- 已知问题（与本适配层无关）：`openai-responses` 线路的企业行在 OMP 里会在其兼容层报
-  `e.identity.class` 之类的内部错误（改思考档位前后都一样）；同一行在 Pi 里正常。
+- **每条交给 Pi 分发器的行都带上 OMP 解析出的 `identity`**：OMP 19.4 的流包装层（loop guard、
+  glyph tokenization、prompt cache）会无条件读 `model.identity.class`，而 Pi 的模型描述符没有
+  这个字段。漏传时每个企业行都会在每轮开始处抛
+  `undefined is not an object (evaluating 't.identity.class')`，OMP 侧表现为一轮空回复 + 报错。
+  适配层把宿主行的 `identity` 原样带上，宿主缺该字段时补 `{class: "unknown"}`。
 
 解封套失败（客户端升级换了 DLL 布局、或不是桌面版安装）时只跳过企业模型并打印警告，
 `trae` 的 SOLO 模型不受影响。
