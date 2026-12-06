@@ -194,9 +194,15 @@ function displayKey(name) {
 function mergeTraeModelSources(remote, wire) {
 	const wireByName = /* @__PURE__ */ new Map();
 	const wireById = /* @__PURE__ */ new Map();
+	// First wins on BOTH tiers. `wire` arrives in directory-function order, so a
+	// later function may only ADD rows — it must never reassign the wire function
+	// of a row an earlier function already resolved. An unconditional `set` here
+	// made the name tier last-wins, which silently rerouted an existing model to
+	// the appended `solo_agent`, the one function documented as rejecting those
+	// bodies with `4001 param is invalid`.
 	for (const model of wire) {
-		wireByName.set(displayKey(model.name), model);
-		wireById.set(displayKey(model.id), model);
+		if (!wireByName.has(displayKey(model.name))) wireByName.set(displayKey(model.name), model);
+		if (!wireById.has(displayKey(model.id))) wireById.set(displayKey(model.id), model);
 	}
 	const result = [];
 	for (const model of remote) {
@@ -1923,24 +1929,95 @@ function buildTraeAgentTaskBody(messages, model, options = {}) {
 	};
 }
 /**
-* Numeric version code sent when the persisted build version is not a plain
-* integer. The upstream binds `x-app-version-code` / `x-ide-version-code` as a
-* number: Trae stores `iCubeLastVersion` as a dotted build string (observed
-* `2.3.76922` on TRAE SOLO CN 0.1.56), which the server rejects with
-* `4001 ... expr_path=app_version_code, cause=parameter type does not match
-* binding data`. Verified 2026-08-29: with a numeric code the same request
-* returns HTTP 200 + `text/event-stream` on
-* `/api/agent/v3/llm_utils_chat` (`solo_work_lite`).
+* Numeric client version code the installed Trae client itself declares.
 *
-* Only the *format* of this field is normalised. Machine, device and app
-* version stay exactly as persisted — nothing here impersonates a device.
+* Two jobs in one header: the upstream binds `x-app-version-code` /
+* `x-ide-version-code` as a NUMBER — Trae stores `iCubeLastVersion` as a dotted
+* build string (observed `2.3.76922` on TRAE SOLO CN 0.1.56), which the server
+* rejects with `4001 ... expr_path=app_version_code, cause=parameter type does
+* not match binding data`; and that same code decides which models exist for
+* the caller. `get_detail_param` WITHHOLDS newer rows from an older code:
+* verified 2026-12-06 on an enterprise tenant (`console.enterprise.trae.cn`),
+* `MiniMax-M4`, `GLM-5.4` and `Step-5` are listed at the code the client sent
+* (`20260908`) and silently vanish at the frozen `20260716` this used to send,
+* while `Doubao_1_6` in the same `solo_agent` family is listed either way. The
+* header is required — omitting it answers
+* `4001 binding: expr_path=app_version_code, missing required data`.
+*
+* So the value comes from the client itself, never a guess: the model cache it
+* fetched its own roster into declares the exact `version_code` it sent. A
+* desktop `storage.json` only publishes the DOTTED `iCubeLastVersion`, which
+* cannot bind as this header, so that field is not a source. Machine, device
+* and app version stay exactly as persisted — nothing here impersonates a
+* device, and a machine whose client never wrote a cache keeps the static
+* fallback.
 */
-const TRAE_VERSION_CODE_FALLBACK = "20260716";
+function readTraeClientVersionCode(options = {}) {
+	const platform = options.platform ?? process.platform;
+	const home = options.home ?? homedir();
+	const env = options.env ?? process.env;
+	const roots = [];
+	if (platform === "win32") {
+		for (const value of [env["USERPROFILE"], home]) if (typeof value === "string" && value !== "" && !roots.includes(value)) roots.push(value);
+	} else roots.push(home);
+	let newest;
+	for (const root of roots) for (const name of CLI_HOME_NAMES) for (const relative of TRAE_CLIENT_CACHE_PATHS) {
+		let text;
+		try {
+			text = readFileSync(join(root, name, relative), "utf8");
+		} catch {
+			continue;
+		}
+		let code;
+		try {
+			// `client_version` is `<semver>:<variant>:<json>`; the code lives in
+			// the JSON tail. Anything else is a shape this reader does not know.
+			const clientVersion = JSON.parse(text)["client_version"];
+			if (typeof clientVersion !== "string") continue;
+			const at = clientVersion.indexOf("{");
+			if (at < 0) continue;
+			code = String(JSON.parse(clientVersion.slice(at))["version_code"] ?? "").trim();
+		} catch {
+			continue;
+		}
+		if (!/^\d{8}$/.test(code)) continue;
+		if (newest === void 0 || code > newest) newest = code;
+	}
+	return newest;
+}
+/** Client model caches carrying the `client_version` code, relative to a CLI home. */
+const TRAE_CLIENT_CACHE_PATHS = ["cli/models_cache.json", "model-provider/trae/models_cache.json"];
+/** Escape hatch mirroring `PI_TRAE_CN_CHAT_BASE`; an explicit code wins. */
+const TRAE_VERSION_CODE_OVERRIDE = (process.env["PI_TRAE_VERSION_CODE"] ?? "").trim();
+/** Static last known-good code for a machine whose client never wrote a cache. */
+const TRAE_VERSION_CODE_STATIC = "20260908";
+/** Every code that reaches the header must be exactly 8 digits, or it cannot bind as a number. */
+const TRAE_VERSION_CODE_RE = /^\d{8}$/;
+let traeVersionCode;
+/**
+* Normalised numeric code: the validated override, else the client's own, else
+* the last known-good.
+*
+* Read once per process, on the first header build rather than at import: the
+* detection is blocking file I/O, and the client may only write its cache after
+* this module is loaded.
+*/
+function traeVersionCodeFallback() {
+	if (traeVersionCode !== void 0) return traeVersionCode;
+	// A malformed override must never reach the header: the upstream binds it as a
+	// NUMBER and answers `4001 ... parameter type does not match binding data`.
+	traeVersionCode = TRAE_VERSION_CODE_RE.test(TRAE_VERSION_CODE_OVERRIDE) ? TRAE_VERSION_CODE_OVERRIDE : readTraeClientVersionCode() ?? TRAE_VERSION_CODE_STATIC;
+	return traeVersionCode;
+}
 /** Keep a purely numeric build version; fall back when it cannot bind. */
 function normalizeTraeVersionCode(buildVersion) {
-	if (buildVersion === void 0 || buildVersion.trim() === "") return TRAE_VERSION_CODE_FALLBACK;
+	// An explicit override wins over everything, including a persisted numeric
+	// build version: it exists to force a code the installed client does not
+	// declare, and a persisted `iCubeLastVersion` must not silently defeat it.
+	if (TRAE_VERSION_CODE_RE.test(TRAE_VERSION_CODE_OVERRIDE)) return TRAE_VERSION_CODE_OVERRIDE;
+	if (buildVersion === void 0 || buildVersion.trim() === "") return traeVersionCodeFallback();
 	const trimmed = buildVersion.trim();
-	return /^\d+$/.test(trimmed) ? trimmed : TRAE_VERSION_CODE_FALLBACK;
+	return /^\d+$/.test(trimmed) ? trimmed : traeVersionCodeFallback();
 }
 /**
 * Headers shared by every Trae edition. The same shape is accepted by both
@@ -2040,15 +2117,33 @@ const TRAE_SOLO_FUNCTION = "solo_work_lite";
 * latter streams normally). Rather than betting on a single function, the
 * directory unions them; the first function to provide a config wins, so the
 * order below decides which wire name a model is called with.
+*
+* `solo_agent` is appended last on CN: the remote skeleton advertises rows the
+* first two functions never list, and the merge DROPS every skeleton row with
+* no wire match. Verified 2026-12-06 on an enterprise tenant
+* (`console.enterprise.trae.cn`): `MiniMax-M4`, `GLM-5.4`, `Step-5` and
+* `Doubao_1_6` are callable ONLY through `solo_agent` (the same body sent to
+* `solo_work_remote`/`solo_work_lite` answers `4001 param is invalid`), so
+* without it the whole region loses those four rows while Trae's own picker
+* still lists them. Appended last — not first — so every row the existing
+* functions already resolve keeps its current wire function; only the
+* previously-dropped rows start routing through `solo_agent`.
 */
 const TRAE_DIRECTORY_FUNCTIONS = {
-	cn: ["solo_work_remote", TRAE_SOLO_FUNCTION],
+	cn: ["solo_work_remote", TRAE_SOLO_FUNCTION, "solo_agent"],
 	ai: [
 		"solo_agent",
 		"solo_work_remote",
 		TRAE_SOLO_FUNCTION
 	]
 };
+/**
+* Directory functions whose absence must not mark a directory incomplete.
+*
+* `solo_agent` is first on `ai` (its primary roster) but only appended on CN, so
+* a CN tenant that never registers it is normal rather than degraded.
+*/
+const TRAE_OPTIONAL_DIRECTORY_FUNCTIONS = /* @__PURE__ */ new Set(["solo_agent"]);
 const TRAE_SOLO_CHAT_PATH = "/api/agent/v3/llm_utils_chat";
 const TRAE_SOLO_MODELS_PATH = "/api/ide/v1/get_detail_param";
 function classify(status) {
@@ -2204,7 +2299,15 @@ var TraeSoloUpstreamClient = class {
 				const document = await response.json();
 				list = Array.isArray(document["config_info_list"]) ? document["config_info_list"] : [];
 			} catch (error) {
-				failures.push(`${directoryFunction}: ${String(error).slice(0, 80)}`);
+				const reason = `${directoryFunction}: ${String(error).slice(0, 80)}`;
+				// An appended function must not become a completeness gate. `solo_agent`
+				// is on the CN list only to recover rows the other two never list, so a
+				// tenant that does not publish it is a deterministic condition, not a
+				// transient one: recording it as a failure would keep `complete` false
+				// forever and re-fire full discovery every 60 s instead of once per
+				// 30-minute TTL. Log it and keep the directory cacheable.
+				if (TRAE_OPTIONAL_DIRECTORY_FUNCTIONS.has(directoryFunction)) this.options.log?.("dsh-connect-trae: optional directory function unavailable", { directoryFunction, reason });
+				else failures.push(reason);
 				continue;
 			}
 			this.collectModels(list, directoryFunction, byId);
@@ -4025,7 +4128,8 @@ export {
   TRAE_STREAM_IDLE_TIMEOUT_MS,
   TRAE_USAGE_PATH,
   TRAE_CHECKIN_PATH,
-  TRAE_VERSION_CODE_FALLBACK,
+  traeVersionCodeFallback,
+  readTraeClientVersionCode,
   traeWebUsage,
   applyContextBudgets,
   applyImageSelection,

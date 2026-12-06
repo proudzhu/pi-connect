@@ -11,6 +11,10 @@
  */
 const assert = require('node:assert')
 const os = require('node:os')
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const { pathToFileURL } = require('node:url')
 let failures = 0
 const check = (name, fn) => {
   try {
@@ -47,6 +51,8 @@ const directoryResponse = (...names) => ({
     createTraeShim,
     createQoderShim,
     TraeSoloUpstreamClient,
+    mergeTraeModelSources,
+    readTraeClientVersionCode,
   } = await import('./src/trae/lib/trae-core.js')
   const qoderShim = await import('./src/qoder/lib/shim.js')
 
@@ -194,9 +200,9 @@ const directoryResponse = (...names) => ({
     })
 
     const result = await client.fetchModelsDetailed()
-    check('两个函数都被请求', () => assert.strictEqual(calls.length, 2, `实际 ${calls.length} 次`))
+    check('三个函数都被请求', () => assert.strictEqual(calls.length, 3, `实际 ${calls.length} 次`))
     check('部分成功仍返回可用模型', () => assert.deepStrictEqual(result.models.map((m) => m.id), ['glm-5.3']))
-    check('失败函数被上报', () => assert.match(result.failures.join(';'), /solo_work_lite|503/))
+    check('失败函数被上报', () => assert.match(result.failures.join(';'), /solo_work_lite|solo_agent|503/))
 
     const plain = await client.fetchModels()
     check('fetchModels 仍返回纯数组', () => assert.ok(Array.isArray(plain)))
@@ -216,6 +222,30 @@ const directoryResponse = (...names) => ({
     const models = await client.fetchModels()
     check('全部成功时正常返回并集', () =>
       assert.deepStrictEqual(models.map((m) => m.id).sort(), ['glm-5.3', 'kimi-k3']))
+  }
+
+  {
+    // 目录并集必须覆盖「只有 solo_agent 列出的行」：远端骨架会广告 MiniMax-M4 /
+    // GLM-5.4 / Step-5 / Doubao_1_6，而合并规则会丢弃没有 wire 匹配的骨架行。
+    // 漏掉 solo_agent 时这四行在 OMP/Pi 里整批消失（Trae 自己的选择器仍可见）。
+    const client = new TraeSoloUpstreamClient({
+      credential: async () => CREDENTIAL,
+      identity: async () => ({}),
+      log: () => {},
+      fetchImpl: async (_url, init) => {
+        const fn = JSON.parse(init.body).function
+        // 与真实租户一致：work_remote / work_lite 都不列 miniMax-M4，只有 solo_agent 列。
+        if (fn === 'solo_agent') return directoryResponse('minimax-m4', 'glm-5.4')
+        if (fn === 'solo_work_remote') return directoryResponse('glm-5.3')
+        return directoryResponse('kimi-k3')
+      },
+    })
+    const models = await client.fetchModels()
+    check('solo_agent 独占的行进入并集', () =>
+      assert.deepStrictEqual(
+        models.map((m) => m.id).sort(),
+        ['glm-5.3', 'glm-5.4', 'kimi-k3', 'minimax-m4'],
+      ))
   }
 
   // -----------------------------------------------------------------
@@ -463,6 +493,116 @@ const directoryResponse = (...names) => ({
       assert.ok(stack.wire.callableKeys.has('glm-5.3'))
       assert.ok(stack.wire.callableKeys.has('glm 5.3 turbo'))
     })
+  }
+
+  // -----------------------------------------------------------------
+  console.log('\n[9] 追加的目录函数只能新增行，不能改写已有行的 wire function')
+
+  {
+    // 同一显示名、不同 wire id：远端行只能走 name 层匹配，必须解析到先应答的函数。
+    const merged = mergeTraeModelSources(
+      [{ id: 'kimi-k3-display', name: 'Kimi K3' }],
+      [
+        { id: 'kimi-k3', name: 'Kimi K3', function: 'solo_work_remote' },
+        { id: 'kimi-k3-v2', name: 'Kimi K3', function: 'solo_agent' },
+      ],
+    )
+    check('已有行保持原有 wire function', () => {
+      assert.strictEqual(merged.length, 1)
+      assert.strictEqual(merged[0].wireFunction, 'solo_work_remote')
+    })
+  }
+
+  // -----------------------------------------------------------------
+  console.log('\n[10] 可选目录函数缺失不影响目录完整性（否则 30 分钟 TTL 退化为 60 秒）')
+
+  {
+    const client = new TraeSoloUpstreamClient({
+      credential: async () => CREDENTIAL,
+      identity: async () => ({}),
+      log: () => {},
+      fetchImpl: async (_url, init) => {
+        const fn = JSON.parse(init.body).function
+        if (fn === 'solo_agent') return { ok: false, status: 503, json: async () => ({}) }
+        return directoryResponse(fn === 'solo_work_remote' ? 'glm-5.3' : 'kimi-k3')
+      },
+    })
+    const result = await client.fetchModelsDetailed()
+    check('可选函数缺失不记为失败', () => assert.deepStrictEqual(result.failures, []))
+    check('其余函数仍返回并集', () =>
+      assert.deepStrictEqual(result.models.map((m) => m.id).sort(), ['glm-5.3', 'kimi-k3']))
+  }
+
+  {
+    const client = new TraeSoloUpstreamClient({
+      credential: async () => CREDENTIAL,
+      identity: async () => ({}),
+      log: () => {},
+      fetchImpl: async (_url, init) => {
+        const fn = JSON.parse(init.body).function
+        if (fn === 'solo_work_lite') return { ok: false, status: 503, json: async () => ({}) }
+        return directoryResponse('glm-5.3')
+      },
+    })
+    const result = await client.fetchModelsDetailed()
+    check('必需函数失败仍被上报', () => assert.match(result.failures.join(';'), /solo_work_lite.*HTTP 503/))
+  }
+
+  // -----------------------------------------------------------------
+  console.log('\n[11] 数字版本码取自本机客户端缓存，且覆盖项必须可绑定为数字')
+
+  {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-version-code-'))
+    const cli = path.join(sandbox, '.trae', 'cli')
+    fs.mkdirSync(cli, { recursive: true })
+    fs.writeFileSync(
+      path.join(cli, 'models_cache.json'),
+      JSON.stringify({
+        client_version: `0.216.0:trae_tob:${JSON.stringify({ version_code: '20260908', agent_type: 'chat' })}`,
+        models: [],
+      }),
+    )
+    const env = { USERPROFILE: sandbox }
+    check('客户端缓存提供数字码', () =>
+      assert.strictEqual(readTraeClientVersionCode({ home: sandbox, platform: 'win32', env }), '20260908'))
+    check('无缓存的机器没有可读码', () =>
+      assert.strictEqual(readTraeClientVersionCode({ home: path.join(sandbox, 'nope'), platform: 'win32', env: {} }), undefined))
+
+    // 模块初始化时读取缓存，因此走子进程；本进程的纯函数调用证明不了这一点。
+    const CORE = pathToFileURL(path.join(__dirname, 'src', 'trae', 'lib', 'trae-core.js')).href
+    const probe = (extraEnv = {}) => {
+      const run = spawnSync(
+        process.execPath,
+        ['--input-type=module', '-e',
+          `const core = await import(${JSON.stringify(CORE)});
+           console.log(JSON.stringify({
+             fallback: core.traeVersionCodeFallback(),
+             dotted: core.normalizeTraeVersionCode('2.3.108162'),
+             numeric: core.normalizeTraeVersionCode('20250101'),
+           }));`],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, USERPROFILE: sandbox, HOME: sandbox, PI_TRAE_VERSION_CODE: '', ...extraEnv },
+        },
+      )
+      assert.strictEqual(run.status, 0, run.stderr || run.stdout)
+      return JSON.parse(run.stdout.trim())
+    }
+
+    check('模块初始化读到客户端缓存', () => assert.strictEqual(probe().fallback, '20260908'))
+    check('点分版本回退到检测到的码', () => assert.strictEqual(probe().dotted, '20260908'))
+    check('已持久化的数字码原样通过', () => assert.strictEqual(probe().numeric, '20250101'))
+    check('显式覆盖优先于已持久化的数字码', () =>
+      assert.strictEqual(probe({ PI_TRAE_VERSION_CODE: '20261124' }).numeric, '20261124'))
+    check('非法覆盖项不会发往上游', () => {
+      for (const bad of ['abc', '2026112', '202611240', '2026-11-24']) {
+        const out = probe({ PI_TRAE_VERSION_CODE: bad })
+        assert.strictEqual(out.fallback, '20260908', bad)
+        assert.match(out.dotted, /^\d{8}$/, bad)
+      }
+    })
+
+    fs.rmSync(sandbox, { recursive: true, force: true })
   }
 
   console.log(`\n${failures === 0 ? 'PASS  刷新路由与目录完整性符合预期' : `FAIL  ${failures} 项断言失败`}`)

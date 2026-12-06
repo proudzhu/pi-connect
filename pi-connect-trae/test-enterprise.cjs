@@ -17,7 +17,7 @@ const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
-const { join } = require("node:path");
+const { join, dirname } = require("node:path");
 const { pathToFileURL } = require("node:url");
 
 const CORE = pathToFileURL(join(__dirname, "lib", "trae-core.js")).href;
@@ -200,6 +200,173 @@ const check = async (name, fn) => {
     assert.match(text, /"finish_reason":"stop"/);
     assert.match(text, /data: \[DONE\]/);
     assert.doesNotMatch(text, /trae_upstream_error/);
+  });
+
+  // --- 6. the numeric version code follows the installed client ---
+  // Module init reads the client's own cache, so every case that depends on the
+  // frozen constant runs in a child process with a sandboxed home; a pure
+  // `readTraeClientVersionCode(...)` call in this process cannot prove it.
+  const versionCodeProbe = (env = {}) => {
+    const run = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const core = await import(${JSON.stringify(CORE)});
+         console.log(JSON.stringify({
+           fallback: core.traeVersionCodeFallback(),
+           dotted: core.normalizeTraeVersionCode("2.3.108162"),
+           numeric: core.normalizeTraeVersionCode("20250101"),
+           none: core.normalizeTraeVersionCode(undefined),
+         }));`,
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          USERPROFILE: HOME,
+          HOME,
+          APPDATA,
+          // A developer's own export must never mask what is under test.
+          PI_TRAE_VERSION_CODE: "",
+          ...env,
+        },
+      },
+    );
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    return JSON.parse(run.stdout.trim());
+  };
+  const writeClientCache = (relative, versionCode) => {
+    const target = join(HOME, ".trae", relative);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(
+      target,
+      JSON.stringify({
+        fetched_at: "2026-12-06T04:19:33.935328600Z",
+        client_version: `0.216.0:trae_tob:${JSON.stringify({ version_code: versionCode, agent_type: "chat" })}`,
+        provider_mode: "replaces_bundled_catalog",
+        cache_schema_version: 8,
+        models: [],
+      }),
+    );
+  };
+
+  await check("the client's own model cache supplies the numeric version code", async () => {
+    reset();
+    writeClientCache(join("cli", "models_cache.json"), "20260908");
+    const sandboxEnv = { USERPROFILE: HOME, HOME };
+    assert.equal(core.readTraeClientVersionCode({ home: HOME, platform: "win32", env: sandboxEnv }), "20260908");
+    // The dotted desktop build cannot bind as the numeric header, so the client
+    // cache's code must win over it; a numeric code passes through untouched.
+    const out = versionCodeProbe();
+    assert.equal(out.fallback, "20260908", "module init must read the client cache");
+    assert.equal(out.dotted, "20260908", "a dotted build falls back to the detected code");
+    assert.equal(out.numeric, "20250101", "a persisted numeric code passes through untouched");
+    assert.equal(out.none, "20260908");
+  });
+
+  await check("the newest of several client caches wins", async () => {
+    reset();
+    writeClientCache(join("cli", "models_cache.json"), "20260908");
+    writeClientCache(join("model-provider", "trae", "models_cache.json"), "20261124");
+    assert.equal(versionCodeProbe().fallback, "20261124");
+  });
+
+  await check("a malformed cache never yields a code", async () => {
+    reset();
+    for (const broken of ["not json", JSON.stringify({}), JSON.stringify({ client_version: 42 }), JSON.stringify({ client_version: "1.0.0:cn:" }), JSON.stringify({ client_version: '1.0.0:cn:{"version_code":"2026"}' })]) {
+      const target = join(HOME, ".trae", "cli", "models_cache.json");
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, broken);
+      assert.equal(core.readTraeClientVersionCode({ home: HOME, platform: "win32", env: { USERPROFILE: HOME, HOME } }), undefined, broken);
+    }
+  });
+
+  await check("PI_TRAE_VERSION_CODE overrides detection and a persisted numeric code", () => {
+    reset();
+    writeClientCache(join("cli", "models_cache.json"), "20260908");
+    const out = versionCodeProbe({ PI_TRAE_VERSION_CODE: "20261124" });
+    assert.equal(out.fallback, "20261124", "the override wins over the client cache");
+    assert.equal(out.numeric, "20261124", "the override wins over a persisted numeric build version");
+    assert.equal(out.dotted, "20261124");
+  });
+
+  await check("a malformed PI_TRAE_VERSION_CODE is ignored, never sent upstream", () => {
+    reset();
+    writeClientCache(join("cli", "models_cache.json"), "20260908");
+    // The upstream binds this header as a NUMBER; a typo must not take the region
+    // down with `4001 ... parameter type does not match binding data`.
+    for (const bad of ["abc", "2026112", "202611240", "2026-11-24", "20261124x"]) {
+      const out = versionCodeProbe({ PI_TRAE_VERSION_CODE: bad });
+      assert.equal(out.fallback, "20260908", bad);
+      assert.match(out.dotted, /^\d{8}$/, bad);
+    }
+    // Surrounding whitespace is trimmed before validation, so it is still honoured.
+    assert.equal(versionCodeProbe({ PI_TRAE_VERSION_CODE: " 20261124 " }).fallback, "20261124");
+  });
+
+  await check("a machine with no client cache keeps the static fallback", async () => {
+    reset();
+    assert.equal(core.readTraeClientVersionCode({ home: HOME, platform: "win32", env: { USERPROFILE: HOME, HOME } }), undefined);
+    const out = versionCodeProbe();
+    assert.equal(out.fallback, "20260908", "the static last-known-good, not an arbitrary 8-digit value");
+    assert.equal(out.none, "20260908");
+  });
+
+  // --- 7. an appended directory function may add rows, never reassign one ---
+  await check("the merge keeps an already-resolved row on its wire function", () => {
+    // Same display name, different wire ids: only the name tier can match the
+    // remote row, and it must resolve to the function that answered first.
+    const merged = core.mergeTraeModelSources(
+      [{ id: "kimi-k3-display", name: "Kimi K3" }],
+      [
+        { id: "kimi-k3", name: "Kimi K3", function: "solo_work_remote" },
+        { id: "kimi-k3-v2", name: "Kimi K3", function: "solo_agent" },
+      ],
+    );
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].wireFunction, "solo_work_remote", "appending solo_agent must not reroute an existing row");
+  });
+
+  await check("an optional directory function failing leaves the directory complete", async () => {
+    const calls = [];
+    const client = new core.TraeSoloUpstreamClient({
+      credential: async () => ({ accessToken: "t", userRegion: "cn", edition: "cn" }),
+      identity: async () => ({}),
+      log: () => {},
+      fetchImpl: async (_url, init) => {
+        const fn = JSON.parse(init.body).function;
+        calls.push(fn);
+        if (fn === "solo_agent") return { ok: false, status: 503, json: async () => ({}) };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ config_info_list: [{ config_name: fn === "solo_work_remote" ? "glm-5.3" : "kimi-k3", display_config: { display_name: "x" } }] }),
+        };
+      },
+    });
+    const result = await client.fetchModelsDetailed();
+    assert.deepStrictEqual(calls, ["solo_work_remote", "solo_work_lite", "solo_agent"]);
+    assert.deepStrictEqual(result.models.map((m) => m.id).sort(), ["glm-5.3", "kimi-k3"]);
+    // `complete: failures.length === 0` gates the 30-minute TTL; a CN tenant
+    // without `solo_agent` must stay cacheable instead of retrying every 60 s.
+    assert.deepStrictEqual(result.failures, [], "a missing optional function is not a failure");
+  });
+
+  await check("a required directory function failing still reports a failure", async () => {
+    const client = new core.TraeSoloUpstreamClient({
+      credential: async () => ({ accessToken: "t", userRegion: "cn", edition: "cn" }),
+      identity: async () => ({}),
+      log: () => {},
+      fetchImpl: async (_url, init) => {
+        const fn = JSON.parse(init.body).function;
+        if (fn === "solo_work_lite") return { ok: false, status: 503, json: async () => ({}) };
+        return { ok: true, status: 200, json: async () => ({ config_info_list: [{ config_name: "glm-5.3", display_config: { display_name: "x" } }] }) };
+      },
+    });
+    const result = await client.fetchModelsDetailed();
+    assert.deepStrictEqual(result.models.map((m) => m.id), ["glm-5.3"]);
+    assert.match(result.failures.join(";"), /solo_work_lite.*HTTP 503/);
   });
 
   rmSync(SANDBOX, { recursive: true, force: true });

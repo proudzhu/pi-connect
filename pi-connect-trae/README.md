@@ -243,6 +243,30 @@ trae                      <企业内置显示名>              1.0M     32.8K   
 - **企业内置模型直连**：`config_source: 2` 的模型列在 `trae` 目录里（用显示名做 id，按模型
   分发到各自的 api/baseUrl/key）；密钥只在本进程内存，目录快照（无 key）落盘、6 小时 TTL（空目录
   30 分钟），见上节。
+- **目录函数并集覆盖全量模型。** Trae 把可调用名单分散在多个 function 下，且某行只有在列它的
+  那个 function 下才真的能调。CN 侧并集 `solo_work_remote` + `solo_work_lite` + `solo_agent`
+  （`solo_agent` 排在最后，已解析的行保持原有 wire function）。少了 `solo_agent` 时，
+  远端骨架里的 `MiniMax-M4` / `GLM-5.4` / `Step-5` / `Doubao_1_6` 因拿不到 wire 匹配而被整批
+  丢弃 —— 而 Trae 自己的选择器仍能看到它们（其企业租户只在 `solo_agent` 下注册这几行，
+  发到 `solo_work_remote`/`solo_work_lite` 一律回 `4001 param is invalid`）。
+  合并按目录函数顺序**两级都是先到先得**：追加的函数只能新增行，不会把已解析行的
+  `wireFunction` 改写成 `solo_agent`（name 层若后写覆盖，会把一个本来可用的模型静默路由到
+  对这些 body 回 `4001` 的那个 function）。
+- **`solo_agent` 缺失不算目录不完整。** 它在 CN 侧只是补齐另两个函数不列的行，所以租户没注册
+  它是确定性状态而非故障：不计入 `failures`，目录照常推进 30 分钟 TTL，只记一条日志。否则
+  `complete` 永远为 false，发现会从每 30 分钟一次退化成每 60 秒一次（3 个函数全量重打）。
+- **`x-ide-version-code` 决定模型可见性。** 该数字码不仅是格式要求（`iCubeLastVersion` 是
+  `2.3.108162` 这种点分串，上游绑定数字会回 4001），还是 `get_detail_param` 的过滤键：低于
+  模型自身阈值时该模型**静默不出现在名单里**（实测租户：`MiniMax-M4`/`GLM-5.4`/`Step-5`
+  需要 `>= 20260818`，冻结的 `20260716` 会丢掉它们）。改为读本机客户端自己的模型缓存
+  （`<cli home>/cli/models_cache.json` 与 `model-provider/trae/models_cache.json` 的
+  `client_version.version_code`，取最新；按 8 位数字校验后比较，所以字典序即数值序），
+  首次构造 header 时读一次并缓存（不在 import 时做阻塞文件读）。
+  - 机器上没有客户端缓存时用静态兜底 `20260908` —— 它同样会随时间过期，届时该机器会重新
+    丢掉新模型，所以升级客户端后请确认缓存已写入。
+  - `PI_TRAE_VERSION_CODE` 显式覆盖，**优先于检测值和已持久化的数字 `iCubeLastVersion`**；
+    非 8 位数字的取值会被忽略（回落到检测/兜底），因为上游把它绑定为数字，写错一个字符就会
+    让整个区域回 `4001 ... parameter type does not match binding data`。
 - **部分发现不丢弃可用模型。** Trae 的目录分散在多个 function 下。某个 function 失败
   （HTTP 5xx、超时，或该账号本就无权访问某个模式）时，其余 function 返回的模型照常启用，
   只是不推进 TTL，下一个请求会重试补齐；只有全部失败才保留上一份目录。此前任一 function

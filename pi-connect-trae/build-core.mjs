@@ -6,6 +6,10 @@
 // 4e. Drop the per-request debug dump
 // 4f. Report a partially discovered SOLO directory instead of throwing
 // 4g. Enterprise (企业版) Trae CN gateway, request ids, upstream error frames
+// 4h. Union `solo_agent` into the CN directory (rows only it lists)
+// 4i. Send the installed client's own numeric version code (model visibility)
+// 4j. Merge both tiers first-wins, so an appended function only adds rows
+// 4k. Never let an optional directory function mark the directory incomplete
 // 5. Keep only protocol core (1-3111); strip usage/web-status/DSH entry
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -497,6 +501,227 @@ text = text.replace(
 );
 if (text.includes("controller.error(upstreamError)") || /controller\.error\(error\);/.test(text)) throw new Error("controller.error still present");
 
+// --- 4h. Union `solo_agent` into the CN directory ---
+// Trae splits its callable roster across SOLO-mode functions, and the remote
+// skeleton's rows are DROPPED by the merge unless a wire function lists them.
+// Verified 2026-12-06 on an enterprise tenant (`console.enterprise.trae.cn`):
+// `MiniMax-M4`, `GLM-5.4`, `Step-5` and `Doubao_1_6` appear in the skeleton and
+// in `solo_agent`, but NOT in `solo_work_remote`/`solo_work_lite` — sending the
+// same body to those answers `4001 param is invalid`. The DSH bundle unions
+// only the latter two for CN, so four advertise-but-uncallable rows vanished
+// from every host built on it. Appended LAST so rows the existing functions
+// already resolve keep their current wire function.
+const CN_FUNCTIONS_ANCHOR = '\tcn: ["solo_work_remote", TRAE_SOLO_FUNCTION],';
+if (text.split(CN_FUNCTIONS_ANCHOR).length !== 2) throw new Error("TRAE_DIRECTORY_FUNCTIONS cn list not found");
+text = text.replace(CN_FUNCTIONS_ANCHOR, '\tcn: ["solo_work_remote", TRAE_SOLO_FUNCTION, "solo_agent"],');
+
+const VERSION_CODE_BLOCK = [
+  "/**",
+  "* Numeric client version code the installed Trae client itself declares.",
+  "*",
+  "* Two jobs in one header: the upstream binds `x-app-version-code` /",
+  "* `x-ide-version-code` as a NUMBER — Trae stores `iCubeLastVersion` as a dotted",
+  "* build string (observed `2.3.76922` on TRAE SOLO CN 0.1.56), which the server",
+  "* rejects with `4001 ... expr_path=app_version_code, cause=parameter type does",
+  "* not match binding data`; and that same code decides which models exist for",
+  "* the caller. `get_detail_param` WITHHOLDS newer rows from an older code:",
+  "* verified 2026-12-06 on an enterprise tenant (`console.enterprise.trae.cn`),",
+  "* `MiniMax-M4`, `GLM-5.4` and `Step-5` are listed at the code the client sent",
+  "* (`20260908`) and silently vanish at the frozen `20260716` this used to send,",
+  "* while `Doubao_1_6` in the same `solo_agent` family is listed either way. The",
+  "* header is required — omitting it answers",
+  "* `4001 binding: expr_path=app_version_code, missing required data`.",
+  "*",
+  "* So the value comes from the client itself, never a guess: the model cache it",
+  "* fetched its own roster into declares the exact `version_code` it sent. A",
+  "* desktop `storage.json` only publishes the DOTTED `iCubeLastVersion`, which",
+  "* cannot bind as this header, so that field is not a source. Machine, device",
+  "* and app version stay exactly as persisted — nothing here impersonates a",
+  "* device, and a machine whose client never wrote a cache keeps the static",
+  "* fallback.",
+  "*/",
+  "function readTraeClientVersionCode(options = {}) {",
+  "\tconst platform = options.platform ?? process.platform;",
+  "\tconst home = options.home ?? homedir();",
+  "\tconst env = options.env ?? process.env;",
+  "\tconst roots = [];",
+  '\tif (platform === "win32") {',
+  '\t\tfor (const value of [env["USERPROFILE"], home]) if (typeof value === "string" && value !== "" && !roots.includes(value)) roots.push(value);',
+  "\t} else roots.push(home);",
+  "\tlet newest;",
+  "\tfor (const root of roots) for (const name of CLI_HOME_NAMES) for (const relative of TRAE_CLIENT_CACHE_PATHS) {",
+  "\t\tlet text;",
+  "\t\ttry {",
+  '\t\t\ttext = readFileSync(join(root, name, relative), "utf8");',
+  "\t\t} catch {",
+  "\t\t\tcontinue;",
+  "\t\t}",
+  "\t\tlet code;",
+  "\t\ttry {",
+  "\t\t\t// `client_version` is `<semver>:<variant>:<json>`; the code lives in",
+  "\t\t\t// the JSON tail. Anything else is a shape this reader does not know.",
+  '\t\t\tconst clientVersion = JSON.parse(text)["client_version"];',
+  '\t\t\tif (typeof clientVersion !== "string") continue;',
+  '\t\t\tconst at = clientVersion.indexOf("{");',
+  "\t\t\tif (at < 0) continue;",
+  '\t\t\tcode = String(JSON.parse(clientVersion.slice(at))["version_code"] ?? "").trim();',
+  "\t\t} catch {",
+  "\t\t\tcontinue;",
+  "\t\t}",
+  "\t\tif (!/^\\d{8}$/.test(code)) continue;",
+  "\t\tif (newest === void 0 || code > newest) newest = code;",
+  "\t}",
+  "\treturn newest;",
+  "}",
+  "/** Client model caches carrying the `client_version` code, relative to a CLI home. */",
+  'const TRAE_CLIENT_CACHE_PATHS = ["cli/models_cache.json", "model-provider/trae/models_cache.json"];',
+  "/** Escape hatch mirroring `PI_TRAE_CN_CHAT_BASE`; an explicit code wins. */",
+  'const TRAE_VERSION_CODE_OVERRIDE = (process.env["PI_TRAE_VERSION_CODE"] ?? "").trim();',
+  "/** Static last known-good code for a machine whose client never wrote a cache. */",
+  'const TRAE_VERSION_CODE_STATIC = "20260908";',
+  "/** Every code that reaches the header must be exactly 8 digits, or it cannot bind as a number. */",
+  'const TRAE_VERSION_CODE_RE = /^\\d{8}$/;',
+  "let traeVersionCode;",
+  "/**",
+  "* Normalised numeric code: the validated override, else the client's own, else",
+  "* the last known-good.",
+  "*",
+  "* Read once per process, on the first header build rather than at import: the",
+  "* detection is blocking file I/O, and the client may only write its cache after",
+  "* this module is loaded.",
+  "*/",
+  "function traeVersionCodeFallback() {",
+  "\tif (traeVersionCode !== void 0) return traeVersionCode;",
+  "\t// A malformed override must never reach the header: the upstream binds it as a",
+  "\t// NUMBER and answers `4001 ... parameter type does not match binding data`.",
+  "\ttraeVersionCode = TRAE_VERSION_CODE_RE.test(TRAE_VERSION_CODE_OVERRIDE) ? TRAE_VERSION_CODE_OVERRIDE : readTraeClientVersionCode() ?? TRAE_VERSION_CODE_STATIC;",
+  "\treturn traeVersionCode;",
+  "}",
+].join("\n");
+
+// --- 4i. Send the installed client's own numeric version code ---
+// The DSH bundle froze `TRAE_VERSION_CODE_FALLBACK = "20260716"`. That constant
+// is also the model-visibility key: `get_detail_param` withholds newer rows
+// from a client reporting an older code (verified 2026-12-06 on an enterprise
+// tenant: MiniMax-M4 / GLM-5.4 / Step-5 need >= 20260818, and are silently
+// dropped at the frozen constant while Doubao_1_6 is listed either way). The
+// desktop `storage.json` only carries the dotted `iCubeLastVersion` (2.3.108162),
+// which cannot bind as the numeric header, so the client's own model cache is
+// read for the exact `version_code` it sent; `PI_TRAE_VERSION_CODE` overrides.
+//
+// The frozen constant's JSDoc documents a fallback that no longer exists, so it
+// is dropped together with the constant — otherwise the replacement block is
+// preceded by a stale comment claiming only the *format* is normalised.
+const VERSION_CODE_ANCHOR = 'const TRAE_VERSION_CODE_FALLBACK = "20260716";';
+if (text.split(VERSION_CODE_ANCHOR).length !== 2) throw new Error("TRAE_VERSION_CODE_FALLBACK not found");
+{
+  const versionLines = text.split("\n");
+  const anchorIdx = versionLines.findIndex((l) => l.includes(VERSION_CODE_ANCHOR));
+  let docClose = anchorIdx - 1;
+  while (docClose >= 0 && versionLines[docClose].trim() === "") docClose -= 1;
+  if (docClose < 0 || versionLines[docClose].trim() !== "*/") throw new Error("TRAE_VERSION_CODE_FALLBACK doc close not found");
+  let docOpen = docClose;
+  while (docOpen >= 0 && versionLines[docOpen].trim() !== "/**") docOpen -= 1;
+  if (docOpen < 0) throw new Error("TRAE_VERSION_CODE_FALLBACK doc open not found");
+  versionLines.splice(docOpen, anchorIdx - docOpen + 1, VERSION_CODE_BLOCK);
+  text = versionLines.join("\n");
+}
+
+// The override must win over a persisted numeric `iCubeLastVersion`, and a
+// malformed one must never reach a header the upstream binds as a number.
+const NORMALIZE_ANCHOR =
+  '\tif (buildVersion === void 0 || buildVersion.trim() === "") return TRAE_VERSION_CODE_FALLBACK;\n' +
+  "\tconst trimmed = buildVersion.trim();\n" +
+  "\treturn /^\\d+$/.test(trimmed) ? trimmed : TRAE_VERSION_CODE_FALLBACK;";
+if (text.split(NORMALIZE_ANCHOR).length !== 2) throw new Error("normalizeTraeVersionCode body not found");
+text = text.replace(
+  NORMALIZE_ANCHOR,
+  [
+    "\t// An explicit override wins over everything, including a persisted numeric",
+    "\t// build version: it exists to force a code the installed client does not",
+    "\t// declare, and a persisted `iCubeLastVersion` must not silently defeat it.",
+    "\tif (TRAE_VERSION_CODE_RE.test(TRAE_VERSION_CODE_OVERRIDE)) return TRAE_VERSION_CODE_OVERRIDE;",
+    '\tif (buildVersion === void 0 || buildVersion.trim() === "") return traeVersionCodeFallback();',
+    "\tconst trimmed = buildVersion.trim();",
+    "\treturn /^\\d+$/.test(trimmed) ? trimmed : traeVersionCodeFallback();",
+  ].join("\n"),
+);
+
+// --- 4j. Merge both tiers first-wins ---
+// `wire` arrives in directory-function order. `collectModels` is first-wins by
+// id, but the name tier used an unconditional `set`, so appending `solo_agent`
+// LAST made it last-wins by display name: a remote row that matches no wire id
+// but shares a display name with a `solo_agent` row silently switched its
+// `wireFunction` to `solo_agent` — the one function documented as answering
+// `4001 param is invalid` for those bodies. An appended function may add rows,
+// never reassign one.
+const MERGE_ANCHOR =
+  "\tfor (const model of wire) {\n" +
+  "\t\twireByName.set(displayKey(model.name), model);\n" +
+  "\t\twireById.set(displayKey(model.id), model);\n" +
+  "\t}";
+if (text.split(MERGE_ANCHOR).length !== 2) throw new Error("mergeTraeModelSources wire loop not found");
+text = text.replace(
+  MERGE_ANCHOR,
+  [
+    "\t// First wins on BOTH tiers. `wire` arrives in directory-function order, so a",
+    "\t// later function may only ADD rows — it must never reassign the wire function",
+    "\t// of a row an earlier function already resolved. An unconditional `set` here",
+    "\t// made the name tier last-wins, which silently rerouted an existing model to",
+    "\t// the appended `solo_agent`, the one function documented as rejecting those",
+    "\t// bodies with `4001 param is invalid`.",
+    "\tfor (const model of wire) {",
+    "\t\tif (!wireByName.has(displayKey(model.name))) wireByName.set(displayKey(model.name), model);",
+    "\t\tif (!wireById.has(displayKey(model.id))) wireById.set(displayKey(model.id), model);",
+    "\t}",
+  ].join("\n"),
+);
+
+// --- 4k. An optional directory function must not gate completeness ---
+// `solo_agent` is appended on CN only to recover rows the other two never list,
+// so a tenant that does not publish it is normal, not degraded. Recording its
+// failure in `failures` would keep `complete: false` forever and re-fire full
+// discovery every 60 s instead of once per 30-minute TTL.
+const OPTIONAL_FUNCTIONS_ANCHOR = 'const TRAE_SOLO_CHAT_PATH = "/api/agent/v3/llm_utils_chat";';
+if (text.split(OPTIONAL_FUNCTIONS_ANCHOR).length !== 2) throw new Error("TRAE_SOLO_CHAT_PATH not found");
+text = text.replace(
+  OPTIONAL_FUNCTIONS_ANCHOR,
+  [
+    "/**",
+    "* Directory functions whose absence must not mark a directory incomplete.",
+    "*",
+    "* `solo_agent` is first on `ai` (its primary roster) but only appended on CN, so",
+    "* a CN tenant that never registers it is normal rather than degraded.",
+    "*/",
+    'const TRAE_OPTIONAL_DIRECTORY_FUNCTIONS = /* @__PURE__ */ new Set(["solo_agent"]);',
+    OPTIONAL_FUNCTIONS_ANCHOR,
+  ].join("\n"),
+);
+
+const OPTIONAL_FAILURE_ANCHOR =
+  "\t\t\t} catch (error) {\n" +
+  "\t\t\t\tfailures.push(`${directoryFunction}: ${String(error).slice(0, 80)}`);\n" +
+  "\t\t\t\tcontinue;\n" +
+  "\t\t\t}";
+if (text.split(OPTIONAL_FAILURE_ANCHOR).length !== 2) throw new Error("directory function failure handler not found");
+text = text.replace(
+  OPTIONAL_FAILURE_ANCHOR,
+  [
+    "\t\t\t} catch (error) {",
+    "\t\t\t\tconst reason = `${directoryFunction}: ${String(error).slice(0, 80)}`;",
+    "\t\t\t\t// An appended function must not become a completeness gate. `solo_agent`",
+    "\t\t\t\t// is on the CN list only to recover rows the other two never list, so a",
+    "\t\t\t\t// tenant that does not publish it is a deterministic condition, not a",
+    "\t\t\t\t// transient one: recording it as a failure would keep `complete` false",
+    "\t\t\t\t// forever and re-fire full discovery every 60 s instead of once per",
+    "\t\t\t\t// 30-minute TTL. Log it and keep the directory cacheable.",
+    "\t\t\t\tif (TRAE_OPTIONAL_DIRECTORY_FUNCTIONS.has(directoryFunction)) this.options.log?.(\"dsh-connect-trae: optional directory function unavailable\", { directoryFunction, reason });",
+    "\t\t\t\telse failures.push(reason);",
+    "\t\t\t\tcontinue;",
+    "\t\t\t}",
+  ].join("\n"),
+);
+
 // --- 5. Strip the DSH-only regions, keep the protocol core + usage/check-in logic ---
 // Kept: everything through `src/web-status.ts` (usage client, check-in status,
 // credit/check-in projection helpers used by the Pi commands).
@@ -568,7 +793,8 @@ const out = [
   "  TRAE_STREAM_IDLE_TIMEOUT_MS,",
   "  TRAE_USAGE_PATH,",
   "  TRAE_CHECKIN_PATH,",
-  "  TRAE_VERSION_CODE_FALLBACK,",
+  "  traeVersionCodeFallback,",
+  "  readTraeClientVersionCode,",
   "  traeWebUsage,",
   "  applyContextBudgets,",
   "  applyImageSelection,",
