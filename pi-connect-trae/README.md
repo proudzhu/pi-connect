@@ -146,17 +146,19 @@ trae                      <企业内置显示名>              1.0M     32.8K   
 
 - **密钥只在本进程内存里。** 目录里的 `custom_config.ak` 是 Trae 原生凭据封套
   （`base64(nonce[12] || AES-256-GCM 密文 || tag[16])`），key/AAD 从本机 Trae CN 客户端的
-  `modules/ai-agent/ai_agent.dll` 标记字节派生（只读标记，不碰客户端自己的凭据）。
+  `modules/ai-agent/ai_agent.dll` / `harness.dll` 标记字节派生（只读标记，不碰客户端自己的凭据）。
   解封套发生在**发现目录时**（冷启动首次发现或快照过期后的刷新），解出的明文只留在本进程内存；
   落盘快照永远只有元数据。
 - **客户端装在哪儿都能找到。** 桌面版默认装在 `%LOCALAPPDATA%\Programs\Trae CN`，但安装程序
   允许改目录（例如 `D:\Program Files\Trae.CN`），所以先读注册表 Uninstall 项里的
   `InstallLocation`（HKCU / HKLM / WOW6432Node），再退回默认路径扫；都不对时用环境变量
   `TRAE_CN_APP_ROOT` 直接指向安装目录。
-- **两种 DLL 布局都支持。** 2.3.x 在 `ai_agent.dll` 里放 `key(64 hex) + AAD(10 位数字) + salt(20 hex)`，
+- **DLL 布局都支持。** 2.3.x 在 `ai_agent.dll` 里放 `key(64 hex) + AAD(10 位数字) + salt(20 hex)`，
   并在 `harness.dll` 的 `key too shortrandom too short` panic 串前再放一份 `key + salt`；
-  3.4.x 去掉了 `harness.dll` 那份，`ai_agent.dll` 自己就够。插件以 `ai_agent.dll` 为准，
-  `harness.dll` 存在时只用来交叉校验（两份不一致说明 DLL 版本不匹配，宁可报错也不发错 key）。
+  3.4.x 去掉了 `harness.dll` 那份，`ai_agent.dll` 自己就够。较新的 3.4.x（实测 3.4.33）连
+  `ai_agent.dll` 都不再携带，只留 `harness.dll`：`key + salt` 仍在 panic 串前，10 位 AAD 改为在代码里
+  用立即数写入栈槽（`movabs` + `mov` 指令序列），插件从该序列读取。存在 `ai_agent.dll` 时仍以它为准，
+  `harness.dll` 有副本时只用来交叉校验（两份不一致说明 DLL 版本不匹配，宁可报错也不发错 key）。
 - **首帧不阻塞列表。** 快照里没有 key，所以冷启动后的首个请求需要在 `stream`/`streamSimple`
   里等一次解封：这两个钩子必须同步返回，插件用一个 deferred 流先把事件转发出来，同一进程
   后续请求直接同步命中。

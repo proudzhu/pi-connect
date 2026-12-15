@@ -43,6 +43,22 @@ const AI_AGENT_PREFIX_BYTES = 94;
 const HARNESS_SHAPE = /^[0-9a-f]{84}$/;
 const AI_AGENT_SHAPE = /^[0-9a-f]{64}[0-9]{10}[0-9a-f]{20}$/;
 
+/**
+ * Machine-code sequence that materializes the 10-digit AAD in newer Windows
+ * clients that no longer ship `ai_agent.dll`.
+ *
+ * It writes the AAD's first 8 digits with `movabs rax, imm64; mov [rsp+slot], rax`
+ * and the last 2 digits with `mov word ptr [rsp+lastWord], imm16`, then calls
+ * the cipher with the AAD pointer and length 10. The three stack offsets encode
+ * the slot consistently, which keeps the match unambiguous.
+ */
+const AAD_INITIALIZER = new RegExp(
+  String.raw`\x66\xc7\x44\x24(?<zeroWord>.)\x00\x00\xc7\x44\x24(?<zeroDword>.)\x00\x00\x00\x00` +
+    String.raw`\x48\xb8(?<first>[0-9]{8})\x48\x89\x44\x24(?<block>.)\x66\xc7\x44\x24(?<lastWord>.)(?<last>[0-9]{2})` +
+    String.raw`\x48\x8d\x54\x24\k<block>\x41\xb8\x01\x00\x00\x00`,
+  "gs",
+);
+
 /** Read at most 1 MiB per step; the DLLs are hundreds of MiB. */
 const SCAN_CHUNK_BYTES = 1024 * 1024;
 
@@ -181,6 +197,68 @@ export function traeAppRoots(platform = process.platform, home = homedir(), env 
   return [...new Set(roots)];
 }
 
+/** Derive the AES-256-GCM key/AAD from the 94-char marker material. */
+function deriveProfile(material) {
+  if (!AI_AGENT_SHAPE.test(material)) throw new Error("credential markers have an unexpected shape");
+  const key = Buffer.from(material.slice(0, 64), "hex");
+  const salt = Buffer.from(material.slice(74, 94), "hex");
+  for (let index = 0; index < 8; index += 1) key[index] ^= salt[index];
+  salt.fill(0);
+  return { key, aad: Buffer.from(material.slice(64, 74), "ascii") };
+}
+
+/**
+ * Recover the 94-char marker material from harness.dll alone on newer clients.
+ *
+ * The 84-hex key+salt run is still in front of the `key too shortrandom too
+ * short` panic string, but the 10-digit AAD is no longer stored next to it as
+ * text. The client materializes it in code, so read it from that instruction
+ * sequence and splice it back between key and salt.
+ */
+function readHarnessOnlyMaterial(file) {
+  const markerBytes = Buffer.from(HARNESS_MARKER, "ascii");
+  const harnessPrefixes = new Set();
+  const aads = new Set();
+  let handle;
+  try {
+    handle = openSync(file, "r");
+  } catch {
+    throw new Error(`enterprise models: cannot open ${file}`);
+  }
+  const chunk = Buffer.alloc(SCAN_CHUNK_BYTES);
+  let tail = Buffer.alloc(0);
+  try {
+    let count;
+    while ((count = readSync(handle, chunk, 0, chunk.length, null)) > 0) {
+      const current = chunk.subarray(0, count);
+      const window = tail.length > 0 ? Buffer.concat([tail, current]) : current;
+      let at = -1;
+      while ((at = window.indexOf(markerBytes, at + 1)) >= 0) {
+        if (at >= HARNESS_PREFIX_BYTES) {
+          harnessPrefixes.add(window.subarray(at - HARNESS_PREFIX_BYTES, at).toString("ascii"));
+        }
+      }
+      for (const match of window.toString("latin1").matchAll(AAD_INITIALIZER)) {
+        const { zeroWord, zeroDword, first, block, lastWord, last } = match.groups;
+        const slot = block.charCodeAt(0);
+        if (zeroWord.charCodeAt(0) !== slot + 14 || zeroDword.charCodeAt(0) !== slot + 10 ||
+            lastWord.charCodeAt(0) !== slot + 8) continue;
+        aads.add(first + last);
+      }
+      tail = Buffer.from(window.subarray(Math.max(0, window.length - 256)));
+    }
+  } finally {
+    closeSync(handle);
+  }
+  if (harnessPrefixes.size === 0) throw new Error(`enterprise models: credential marker not found in ${file}`);
+  if (harnessPrefixes.size > 1) throw new Error(`enterprise models: credential marker is ambiguous in ${file}`);
+  if (aads.size === 0) throw new Error(`enterprise models: credential AAD not found in ${file}`);
+  if (aads.size > 1) throw new Error(`enterprise models: credential AAD is ambiguous in ${file}`);
+  const harness = [...harnessPrefixes][0];
+  if (!HARNESS_SHAPE.test(harness)) throw new Error("credential markers have an unexpected shape");
+  return `${harness.slice(0, 64)}${[...aads][0]}${harness.slice(64)}`;
+}
+
 /** Derive the AES-256-GCM key/AAD used by the Trae native credential envelope. */
 export function readNativeCredentialProfile(options = {}) {
   const roots = options.appRoots ?? traeAppRoots(options.platform, options.home, options.env);
@@ -189,43 +267,48 @@ export function readNativeCredentialProfile(options = {}) {
     const moduleRoot = join(root, "modules", "ai-agent");
     const harnessFile = join(moduleRoot, "harness.dll");
     const aiAgentFile = join(moduleRoot, "ai_agent.dll");
-    if (!existsSync(aiAgentFile)) continue;
+    const hasAiAgent = existsSync(aiAgentFile);
+    const hasHarness = existsSync(harnessFile);
+    if (!hasAiAgent && !hasHarness) continue;
     try {
-      // The 94-byte run in front of the crypto module's own source path is
-      // self-describing: key (64 hex) + AAD (10 digits) + salt (20 hex).
-      const aiAgent = findMarkerPrefix(aiAgentFile, AI_AGENT_MARKER, AI_AGENT_PREFIX_BYTES);
-      const a = aiAgent.toString("ascii");
-      if (!AI_AGENT_SHAPE.test(a)) throw new Error("credential markers have an unexpected shape");
-      // Builds up to ~2.3.x repeated the key+salt in front of harness.dll's
-      // `key too shortrandom too short` panic string; 3.4.x dropped that copy,
-      // so harness.dll is optional and only cross-checked when it still has it.
-      const harness = existsSync(harnessFile) ? optionalMarkerPrefix(harnessFile, HARNESS_MARKER, HARNESS_PREFIX_BYTES) : undefined;
-      if (harness !== undefined) {
-        const h = harness.toString("ascii");
-        if (!HARNESS_SHAPE.test(h)) throw new Error("credential markers have an unexpected shape");
-        if (a.slice(0, 64) !== h.slice(0, 64) || a.slice(74, 94) !== h.slice(64, 84)) {
-          throw new Error("credential markers do not agree across DLLs");
+      let material;
+      if (hasAiAgent) {
+        // The 94-byte run in front of the crypto module's own source path is
+        // self-describing: key (64 hex) + AAD (10 digits) + salt (20 hex).
+        material = findMarkerPrefix(aiAgentFile, AI_AGENT_MARKER, AI_AGENT_PREFIX_BYTES).toString("ascii");
+        if (!AI_AGENT_SHAPE.test(material)) throw new Error("credential markers have an unexpected shape");
+        // Builds up to ~2.3.x repeated the key+salt in front of harness.dll's
+        // `key too shortrandom too short` panic string; 3.4.x dropped that copy,
+        // so harness.dll is optional and only cross-checked when it still has it.
+        const harness = hasHarness ? optionalMarkerPrefix(harnessFile, HARNESS_MARKER, HARNESS_PREFIX_BYTES) : undefined;
+        if (harness !== undefined) {
+          const h = harness.toString("ascii");
+          if (!HARNESS_SHAPE.test(h)) throw new Error("credential markers have an unexpected shape");
+          if (material.slice(0, 64) !== h.slice(0, 64) || material.slice(74, 94) !== h.slice(64, 84)) {
+            throw new Error("credential markers do not agree across DLLs");
+          }
         }
+      } else {
+        // Newer builds drop ai_agent.dll entirely; harness.dll carries the
+        // key+salt and the code carries the AAD.
+        material = readHarnessOnlyMaterial(harnessFile);
       }
-      const key = Buffer.from(a.slice(0, 64), "hex");
-      const salt = Buffer.from(a.slice(74, 94), "hex");
-      for (let index = 0; index < 8; index += 1) key[index] ^= salt[index];
-      salt.fill(0);
-      return { key, aad: Buffer.from(a.slice(64, 74), "ascii"), appRoot: root };
+      return { ...deriveProfile(material), appRoot: root };
     } catch (error) {
       errors.push(`${root}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   throw new Error(
-    `enterprise models: no usable Trae CN install (${errors.join("; ") || "no resources/app/modules/ai-agent"})`,
+    `enterprise models: no usable Trae CN install (${errors.join("; ") || "no Trae CN credential markers under resources/app/modules/ai-agent"})`,
   );
 }
 
 /**
  * Same as `findMarkerPrefix`, but `undefined` when the marker is absent.
  *
- * A newer client build than the one we know is not an error: the envelope only
- * needs the `ai_agent.dll` copy. An *ambiguous* marker still is one.
+ * A newer client build than the one we know is not an error: the legacy
+ * ai_agent.dll path only cross-checks harness.dll when it still has the copy.
+ * An *ambiguous* marker still is one.
  */
 function optionalMarkerPrefix(file, marker, prefixBytes) {
   try {

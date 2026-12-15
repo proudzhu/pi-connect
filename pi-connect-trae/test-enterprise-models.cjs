@@ -14,9 +14,10 @@
  *   5. one unusable row costs only that row, never the tenant's whole list;
  *   6. the credential profile is derived from whichever client layout is
  *      installed — 3.4.x keeps the key/AAD/salt in `ai_agent.dll` only, older
- *      builds repeat it in `harness.dll` and are cross-checked — and the app
- *      root comes from the installer's registry entry, not just the default
- *      `%LOCALAPPDATA%\Programs` path.
+ *      builds repeat it in `harness.dll` and are cross-checked, newer builds
+ *      drop `ai_agent.dll` and materialize the AAD in `harness.dll` code — and
+ *      the app root comes from the installer's registry entry, not just the
+ *      default `%LOCALAPPDATA%\Programs` path.
  *
  * Run with: node pi-connect-trae/test-enterprise-models.cjs
  */
@@ -47,13 +48,28 @@ const check = async (name, fn) => {
 const AI_AGENT_MARKER = "apps\\icube_server_rs\\crates\\llm-client\\src\\crypto\\crypto.rs";
 const HARNESS_MARKER = "key too shortrandom too short";
 
+/** The code sequence newer clients use to materialize the 10-digit AAD. */
+function aadInitializer(aadText, slot = 0x40) {
+  const head = Buffer.from([0x66, 0xc7, 0x44, 0x24, slot + 14, 0x00, 0x00, 0xc7, 0x44, 0x24, slot + 10, 0, 0, 0, 0, 0x48, 0xb8]);
+  const middle = Buffer.from([0x48, 0x89, 0x44, 0x24, slot, 0x66, 0xc7, 0x44, 0x24, slot + 8]);
+  const tail = Buffer.from([0x48, 0x8d, 0x54, 0x24, slot, 0x41, 0xb8, 0x01, 0x00, 0x00, 0x00]);
+  return Buffer.concat([
+    head,
+    Buffer.from(aadText.slice(0, 8), "ascii"),
+    middle,
+    Buffer.from(aadText.slice(8, 10), "ascii"),
+    tail,
+  ]);
+}
+
 /**
  * A fake Trae CN install with the credential markers in place.
  *
  * `ai_agent.dll` carries `keyHex(64) + aad(10 digits) + saltHex(20)` in front of
  * the crypto module's source path, which is the whole envelope key material in
  * the 3.4.x layout. `harness: true` adds the older `harness.dll` copy holding
- * `keyHex(64) + saltHex(20)` in front of its panic string.
+ * `keyHex(64) + saltHex(20)` in front of its panic string. `harnessOnly: true`
+ * omits `ai_agent.dll` and stores the AAD in the harness code instead.
  */
 function fakeClient(options = {}) {
   const keyHex = options.keyHex ?? "11".repeat(16) + "22".repeat(16);
@@ -62,11 +78,17 @@ function fakeClient(options = {}) {
   const root = mkdtempSync(join(tmpdir(), "trae-app-"));
   const moduleRoot = join(root, "modules", "ai-agent");
   mkdirSync(moduleRoot, { recursive: true });
-  writeFileSync(
-    join(moduleRoot, "ai_agent.dll"),
-    Buffer.from(`${keyHex}${aadText}${saltHex}${AI_AGENT_MARKER}`, "ascii"),
-  );
-  if (options.harness === true) {
+  if (options.harnessOnly !== true) {
+    writeFileSync(
+      join(moduleRoot, "ai_agent.dll"),
+      Buffer.from(`${keyHex}${aadText}${saltHex}${AI_AGENT_MARKER}`, "ascii"),
+    );
+  }
+  if (options.harnessOnly === true) {
+    const parts = [Buffer.from(`${keyHex}${saltHex}${HARNESS_MARKER}`, "ascii")];
+    if (options.includeAad !== false) parts.push(aadInitializer(aadText));
+    writeFileSync(join(moduleRoot, "harness.dll"), Buffer.concat(parts));
+  } else if (options.harness === true) {
     const harnessKey = options.harnessKeyHex ?? keyHex;
     writeFileSync(
       join(moduleRoot, "harness.dll"),
@@ -325,6 +347,23 @@ function fakeClient(options = {}) {
     assert.throws(
       () => readNativeCredentialProfile({ appRoots: [mismatched.root] }),
       /do not agree across DLLs/,
+    );
+  });
+
+  await check("newer harness-only clients take the AAD from the client code", async () => {
+    const { readNativeCredentialProfile, decodeEnterpriseKey } = await import(MODULE);
+    const layout = fakeClient({ harnessOnly: true });
+    const profile = readNativeCredentialProfile({ appRoots: [layout.root] });
+    assert.deepEqual(profile.key, layout.expectedKey);
+    assert.equal(profile.aad.toString("ascii"), layout.aadText);
+    assert.equal(profile.appRoot, layout.root);
+    const ak = envelope("provider-key-12345", layout.expectedKey, profile.aad);
+    assert.equal(decodeEnterpriseKey(ak, profile), "provider-key-12345");
+    // No AAD initializer means no key material: refuse instead of guessing.
+    const noAad = fakeClient({ harnessOnly: true, includeAad: false });
+    assert.throws(
+      () => readNativeCredentialProfile({ appRoots: [noAad.root] }),
+      /credential AAD not found/,
     );
   });
 
