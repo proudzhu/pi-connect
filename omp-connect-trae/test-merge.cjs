@@ -166,6 +166,24 @@ const soloModel = (id) => ({
     assert.deepEqual(gemini.model.compat, { supportsReasoningEffort: true });
   });
 
+  await check("Responses enterprise rows disable connection-bound native history for OMP", async () => {
+    const gpt = {
+      ...descriptor("GPT6.3"),
+      reasoning: true,
+      thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high" },
+    };
+    const directory = directoryOf([gpt]);
+    const registration = registrationOf(directory, [soloModel("DeepSeek-V4")]);
+    const config = mergeEnterprise(registration, directory);
+    config.streamSimple({ ...soloModel("GPT6.3"), reasoning: true }, { messages: [] }, {});
+    const [call] = registration.provider.calls;
+
+    assert.equal(call.model.api, "openai-responses");
+    assert.equal(call.model.reasoning, true);
+    assert.deepEqual(call.model.thinkingLevelMap, gpt.thinkingLevelMap);
+    assert.deepEqual(call.model.compat, { connectionBoundNativeHistory: false });
+  });
+
   await check("a SOLO row goes to the shim with the region credential", async () => {
     const directory = directoryOf([descriptor("model-b")]);
     const registration = registrationOf(directory, [soloModel("DeepSeek-V4")]);

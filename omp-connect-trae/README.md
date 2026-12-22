@@ -69,6 +69,10 @@ SOLO 行会回 `4222`，企业内置行不受影响。
   这个字段。漏传时每个企业行都会在每轮开始处抛
   `undefined is not an object (evaluating 't.identity.class')`，OMP 侧表现为一轮空回复 + 报错。
   适配层把宿主行的 `identity` 原样带上，宿主缺该字段时补 `{class: "unknown"}`。
+- **Responses 线路（如 `GPT6.3`）显式设置 `compat.connectionBoundNativeHistory: false`**：OMP 19.8
+  会无条件读取该字段，而 Pi 在 Responses 无额外兼容配置时省略整个 `compat` 对象，直接委托会在
+  原生历史初始化时崩溃。企业网关也不复用 OMP 的连接绑定历史，因此每条请求使用独立历史；
+  这不改变 Pi/traex 的模型行为。
 
 解封套失败（客户端升级换了 DLL 布局、或不是桌面版安装）时只跳过企业模型并打印警告，
 `trae` 的 SOLO 模型不受影响。

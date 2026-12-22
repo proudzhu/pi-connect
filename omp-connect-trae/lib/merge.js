@@ -55,11 +55,23 @@ export function toOmpModel(m, extra = {}) {
  * `identity` is OMP's own resolution for the selected row, and its stream
  * wrapper dereferences `identity.class` unconditionally; Pi's descriptor has no
  * such field, so it is attached here rather than inherited from `row`.
+ *
+ * OMP's Responses transport also dereferences `compat` unconditionally. Pi
+ * omits that block when no override is needed, so supply it here and keep the
+ * enterprise route on independent request history rather than an upstream
+ * connection-bound Responses session.
  */
 function delegatedRow(row, identity) {
-  const base = { ...row, identity: identity ?? { class: "unknown" } };
+  const base = {
+    ...row,
+    identity: identity ?? { class: "unknown" },
+    compat: {
+      ...(row.api === "openai-responses" ? { connectionBoundNativeHistory: false } : {}),
+      ...(row.compat ?? {}),
+    },
+  };
   if (row.api !== "anthropic-messages" || row.reasoning !== true) return base;
-  return { ...base, reasoning: false, thinkingLevelMap: undefined, compat: { ...(row.compat ?? {}) } };
+  return { ...base, reasoning: false, thinkingLevelMap: undefined };
 }
 
 /**
